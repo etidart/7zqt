@@ -469,18 +469,19 @@ void setExternalCodecs(IUnknown *handler)
         setCodecs->SetCompressCodecsInfo(g_CodecsObj);
 }
 
-bool openLayer(const QString &path, const QString &streamPath,
-               const std::shared_ptr<CallbackState> &state,
-               ArchiveLayer &layer, QString &error)
+bool openLayerFromStream(const QString &path, IInStream *input, const QString &streamPath,
+                         const std::shared_ptr<CallbackState> &state,
+                         ArchiveLayer &layer, QString &error)
 {
     if (loadCodecs() != S_OK || !g_CodecsObj || g_CodecsObj->Formats.IsEmpty()) {
         error = QStringLiteral("The 7-Zip archive codecs could not be loaded.");
         return false;
     }
-    if (!makeInputStream(streamPath, layer.input)) {
+    if (!input) {
         error = QStringLiteral("Could not open archive stream: %1").arg(streamPath);
         return false;
     }
+    layer.input = input;
 
     auto *callback = new ArchiveOpenCallback(state);
     layer.openCallback = static_cast<IArchiveOpenCallback *>(callback);
@@ -534,6 +535,18 @@ bool openLayer(const QString &path, const QString &streamPath,
         ? QStringLiteral("The file is not a supported archive or its format is unavailable.")
         : formatError(lastResult);
     return false;
+}
+
+bool openLayer(const QString &path, const QString &streamPath,
+               const std::shared_ptr<CallbackState> &state,
+               ArchiveLayer &layer, QString &error)
+{
+    CMyComPtr<IInStream> input;
+    if (!makeInputStream(streamPath, input)) {
+        error = QStringLiteral("Could not open archive stream: %1").arg(streamPath);
+        return false;
+    }
+    return openLayerFromStream(path, input, streamPath, state, layer, error);
 }
 
 bool readEntries(ArchiveLayer &layer, QVector<ArchiveEntry> &entries,
@@ -813,6 +826,29 @@ bool openSession(const ArchiveLocation &location, ArchiveSession &session,
             return false;
         }
 
+        if (parent->getStream) {
+            CMyComPtr<ISequentialInStream> memberStream;
+            const HRESULT streamResult =
+                parent->getStream->GetStream(it->archiveIndex, &memberStream);
+            if (streamResult == S_OK && memberStream) {
+                CMyComPtr<IInStream> nestedInput;
+                memberStream.QueryInterface(IID_IInStream, &nestedInput);
+                if (nestedInput) {
+                    auto nestedLayer = std::make_unique<ArchiveLayer>();
+                    const QString syntheticPath = QDir::temp().filePath(
+                        QStringLiteral("7zqt-inner-%1")
+                            .arg(QUuid::createUuid().toString(QUuid::Id128)));
+                    if (openLayerFromStream(wanted, nestedInput, syntheticPath, state,
+                                            *nestedLayer, error)) {
+                        nestedLayer->parentItemIndex = static_cast<int>(it->archiveIndex);
+                        session.layers.push_back(std::move(nestedLayer));
+                        continue;
+                    }
+                }
+            }
+        }
+
+        error.clear();
         auto tempFile = std::make_unique<QTemporaryFile>(
             QDir::temp().filePath(QStringLiteral("7zqt-inner-XXXXXX")));
         bool streamUnavailable = false;

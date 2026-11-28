@@ -150,6 +150,30 @@ int main(int argc, char *argv[])
                QStringLiteral("Nested archive update did not remove the selected item.")))
         return 1;
 
+    const QString innerTar = QDir(root).filePath(QStringLiteral("inner.tar"));
+    const auto innerTarCreated = SevenZipBackend::createArchive(
+        innerTar, {input}, root, QStringLiteral("tar"), canceled, {});
+    if (!check(innerTarCreated.success,
+               QStringLiteral("Nested TAR creation failed: %1").arg(innerTarCreated.error)))
+        return 1;
+    const QString outerTar = QDir(root).filePath(QStringLiteral("outer.tar"));
+    const auto outerTarCreated = SevenZipBackend::createArchive(
+        outerTar, {innerTar}, root, QStringLiteral("tar"), canceled, {});
+    if (!check(outerTarCreated.success,
+               QStringLiteral("Outer TAR creation failed: %1").arg(outerTarCreated.error)))
+        return 1;
+    QVector<ArchiveEntry> nestedTarEntries;
+    error.clear();
+    if (!check(SevenZipBackend::listArchive(
+                   ArchiveLocation{outerTar, {QStringLiteral("inner.tar")}},
+                   nestedTarEntries, error, canceled, {}),
+               QStringLiteral("Nested TAR listing failed: %1").arg(error)))
+        return 1;
+    if (!check(nestedTarEntries.size() == 1
+                   && nestedTarEntries.constFirst().path == QStringLiteral("input.txt"),
+               QStringLiteral("Nested TAR listing returned unexpected entries.")))
+        return 1;
+
     const QString encryptedArchive = QDir(root).filePath(QStringLiteral("encrypted.7z"));
     const QString expectedPassword = QStringLiteral("integration-password");
     const auto encryptedCreated = SevenZipBackend::createArchive(
