@@ -54,10 +54,19 @@ static std::mutex g_CodecsMutex;
 struct CallbackState
 {
     const std::atomic_bool &cancel;
-    const SevenZipBackend::ProgressCallback &progress;
-    const SevenZipBackend::PasswordCallback &passwordPrompt;
+    SevenZipBackend::ProgressCallback progress;
+    SevenZipBackend::PasswordCallback passwordPrompt;
+    std::mutex passwordMutex;
     std::optional<QString> password;
     bool passwordWasRequested = false;
+
+    CallbackState(const std::atomic_bool &cancelFlag,
+                  SevenZipBackend::ProgressCallback progressCallback,
+                  SevenZipBackend::PasswordCallback passwordCallback)
+        : cancel(cancelFlag), progress(std::move(progressCallback)),
+          passwordPrompt(std::move(passwordCallback))
+    {
+    }
 
     bool isCanceled() const { return cancel.load(std::memory_order_relaxed); }
 
@@ -72,6 +81,7 @@ struct CallbackState
         if (!value)
             return E_INVALIDARG;
         *value = nullptr;
+        std::lock_guard<std::mutex> lock(passwordMutex);
         if (!passwordWasRequested) {
             passwordWasRequested = true;
             if (!passwordPrompt)
@@ -1298,7 +1308,7 @@ std::shared_ptr<CallbackState> makeState(
     const SevenZipBackend::ProgressCallback &progress,
     const SevenZipBackend::PasswordCallback &password)
 {
-    return std::make_shared<CallbackState>(CallbackState{cancel, progress, password});
+    return std::make_shared<CallbackState>(cancel, progress, password);
 }
 
 ArchiveOperationResult runExtract(

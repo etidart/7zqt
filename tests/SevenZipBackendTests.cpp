@@ -190,9 +190,23 @@ int main(int argc, char *argv[])
                    canceled, {}, correctPassword),
                QStringLiteral("Encrypted archive listing failed: %1").arg(error)))
         return 1;
+    int wrongPasswordPrompts = 0;
+    const SevenZipBackend::PasswordCallback retryPassword =
+        [&wrongPasswordPrompts, expectedPassword] {
+            ++wrongPasswordPrompts;
+            return std::optional<QString>(
+                wrongPasswordPrompts == 1 ? QStringLiteral("incorrect-password")
+                                          : expectedPassword);
+        };
+    const auto rejectedPassword = SevenZipBackend::testArchive(
+        encryptedArchive, {}, canceled, {}, retryPassword);
+    if (!check(!rejectedPassword.success && !rejectedPassword.canceled
+                   && wrongPasswordPrompts == 1,
+               QStringLiteral("A rejected password was not reported for retry.")))
+        return 1;
     const auto encryptedTest = SevenZipBackend::testArchive(
-        encryptedArchive, {}, canceled, {}, correctPassword);
-    if (!check(encryptedTest.success,
+        encryptedArchive, {}, canceled, {}, retryPassword);
+    if (!check(encryptedTest.success && wrongPasswordPrompts == 2,
                QStringLiteral("Encrypted archive test failed: %1").arg(encryptedTest.error)))
         return 1;
     const QString encryptedExtracted = QDir(root).filePath(QStringLiteral("encrypted-extracted"));
