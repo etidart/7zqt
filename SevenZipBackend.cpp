@@ -1,30 +1,55 @@
 #include "SevenZipBackend.h"
 
-#include "7zip/UI/Agent/Agent.h"
-#include "7zip/UI/Agent/IFolderArchive.h"
+#include "7zip/Common/CreateCoder.h"
+#include "7zip/IPassword.h"
 #include "7zip/PropID.h"
+#include "7zip/UI/Common/LoadCodecs.h"
 #include "Common/MyCom.h"
 #include "Common/StringConvert.h"
 #include "Windows/PropVariant.h"
 
 #include <QDateTime>
+#include <QCoreApplication>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QSaveFile>
+#include <QSet>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <QUuid>
 
 #include <algorithm>
-#include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <vector>
+
+#ifndef _WIN32
+namespace NWindows::NDLL {
+
+FString GetModuleDirPrefix()
+{
+    const QByteArray path = QCoreApplication::applicationDirPath().toLocal8Bit();
+    FString prefix(path.constData());
+    prefix.Add_PathSepar();
+    return prefix;
+}
+
+}
+#endif
 
 namespace {
 
 using NWindows::NCOM::CPropVariant;
+
+CCodecs *g_CodecsObj = nullptr;
+CExternalCodecs g_ExternalCodecs;
+const CExternalCodecs *g_ExternalCodecs_Ptr = nullptr;
+static CCodecs::CReleaser g_CodecsReleaser;
+static std::mutex g_CodecsMutex;
 
 struct CallbackState
 {
@@ -47,7 +72,6 @@ struct CallbackState
         if (!value)
             return E_INVALIDARG;
         *value = nullptr;
-
         if (!passwordWasRequested) {
             passwordWasRequested = true;
             if (!passwordPrompt)
@@ -83,24 +107,54 @@ QString formatError(HRESULT result)
         .arg(static_cast<quint32>(result), 8, 16, QLatin1Char('0'));
 }
 
+HRESULT loadCodecs()
+{
+    std::lock_guard<std::mutex> lock(g_CodecsMutex);
+    if (g_CodecsObj)
+        return S_OK;
+
+    g_CodecsObj = new CCodecs;
+    g_ExternalCodecs.GetCodecs = g_CodecsObj;
+    g_ExternalCodecs.GetHashers = g_CodecsObj;
+    g_CodecsReleaser.Set(g_CodecsObj);
+
+    HRESULT result = g_CodecsObj->Load();
+    if (result == S_OK && !g_CodecsObj->Formats.IsEmpty()) {
+        result = g_ExternalCodecs.Load();
+        if (result == S_OK) {
+            g_ExternalCodecs_Ptr = &g_ExternalCodecs;
+            return S_OK;
+        }
+    } else if (result == S_OK) {
+        result = E_NOTIMPL;
+    }
+
+    g_CodecsObj->CloseLibs();
+    g_CodecsReleaser.Set(nullptr);
+    g_CodecsObj = nullptr;
+    g_ExternalCodecs.ClearAndRelease();
+    g_ExternalCodecs_Ptr = nullptr;
+    return result;
+}
+
 QString fromBstr(BSTR value)
 {
     return value ? QString::fromWCharArray(value, static_cast<qsizetype>(SysStringLen(value)))
                  : QString();
 }
 
-QString getStringProperty(IFolderFolder *folder, UInt32 index, PROPID propertyId)
+QString getStringProperty(IInArchive *archive, UInt32 index, PROPID propertyId)
 {
     CPropVariant value;
-    if (folder->GetProperty(index, propertyId, &value) != S_OK || value.vt != VT_BSTR)
+    if (archive->GetProperty(index, propertyId, &value) != S_OK || value.vt != VT_BSTR)
         return {};
     return fromBstr(value.bstrVal);
 }
 
-quint64 getUnsignedProperty(IFolderFolder *folder, UInt32 index, PROPID propertyId)
+quint64 getUnsignedProperty(IInArchive *archive, UInt32 index, PROPID propertyId)
 {
     CPropVariant value;
-    if (folder->GetProperty(index, propertyId, &value) != S_OK)
+    if (archive->GetProperty(index, propertyId, &value) != S_OK)
         return 0;
     if (value.vt == VT_UI8)
         return value.uhVal.QuadPart;
@@ -111,10 +165,10 @@ quint64 getUnsignedProperty(IFolderFolder *folder, UInt32 index, PROPID property
     return 0;
 }
 
-bool getBoolProperty(IFolderFolder *folder, UInt32 index, PROPID propertyId)
+bool getBoolProperty(IInArchive *archive, UInt32 index, PROPID propertyId)
 {
     CPropVariant value;
-    if (folder->GetProperty(index, propertyId, &value) != S_OK)
+    if (archive->GetProperty(index, propertyId, &value) != S_OK)
         return false;
     if (value.vt == VT_BOOL)
         return value.boolVal != VARIANT_FALSE;
@@ -123,10 +177,10 @@ bool getBoolProperty(IFolderFolder *folder, UInt32 index, PROPID propertyId)
     return false;
 }
 
-QString getDateProperty(IFolderFolder *folder, UInt32 index)
+QString getDateProperty(IInArchive *archive, UInt32 index)
 {
     CPropVariant value;
-    if (folder->GetProperty(index, kpidMTime, &value) != S_OK || value.vt != VT_FILETIME)
+    if (archive->GetProperty(index, kpidMTime, &value) != S_OK || value.vt != VT_FILETIME)
         return {};
     const quint64 ticks = (static_cast<quint64>(value.filetime.dwHighDateTime) << 32)
         | value.filetime.dwLowDateTime;
@@ -236,7 +290,6 @@ public:
         *processedSize = 0;
         if (!m_opened)
             return E_FAIL;
-
         const char *bytes = static_cast<const char *>(data);
         UInt32 written = 0;
         while (written < size) {
@@ -312,16 +365,14 @@ public:
 
     HRESULT SetTotal(const UInt64 *files, const UInt64 *bytes) throw() override
     {
-        const UInt64 total = bytes ? *bytes : (files ? *files : 0);
-        m_total = total;
-        m_state->report(0, total);
+        m_total = bytes ? *bytes : (files ? *files : 0);
+        m_state->report(0, m_total);
         return m_state->isCanceled() ? E_ABORT : S_OK;
     }
 
     HRESULT SetCompleted(const UInt64 *files, const UInt64 *bytes) throw() override
     {
-        const UInt64 completed = bytes ? *bytes : (files ? *files : 0);
-        m_state->report(completed, m_total);
+        m_state->report(bytes ? *bytes : (files ? *files : 0), m_total);
         return m_state->isCanceled() ? E_ABORT : S_OK;
     }
 
@@ -347,175 +398,22 @@ public:
 private:
     std::shared_ptr<CallbackState> m_state;
     UInt64 m_total = 0;
-};
-
-class ExtractCallback final : public IFolderArchiveExtractCallback,
-                              public ICryptoGetTextPassword,
-                              public CMyUnknownImp
-{
-    Z7_COM_QI_BEGIN2(IFolderArchiveExtractCallback)
-    Z7_COM_QI_ENTRY(ICryptoGetTextPassword)
-    Z7_COM_QI_END
-    Z7_COM_ADDREF_RELEASE
-
-public:
-    explicit ExtractCallback(std::shared_ptr<CallbackState> state)
-        : m_state(std::move(state))
-    {
-    }
-
-    HRESULT SetTotal(UInt64 total) throw() override
-    {
-        m_total = total;
-        m_state->report(0, total);
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT SetCompleted(const UInt64 *completed) throw() override
-    {
-        if (completed)
-            m_state->report(*completed, m_total);
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT AskOverwrite(const wchar_t *, const FILETIME *, const UInt64 *,
-                         const wchar_t *, const FILETIME *, const UInt64 *,
-                         Int32 *answer) throw() override
-    {
-        if (!answer)
-            return E_INVALIDARG;
-        *answer = NOverwriteAnswer::kNo;
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT PrepareOperation(const wchar_t *, Int32, Int32, const UInt64 *) throw() override
-    {
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT MessageError(const wchar_t *message) throw() override
-    {
-        if (message && m_error.isEmpty())
-            m_error = QString::fromWCharArray(message);
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT SetOperationResult(Int32 result, Int32) throw() override
-    {
-        if (result != NArchive::NExtract::NOperationResult::kOK && m_error.isEmpty())
-            m_error = QStringLiteral("7-Zip could not process an item (result %1).").arg(result);
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT CryptoGetTextPassword(BSTR *password) throw() override
-    {
-        return m_state->getPassword(password);
-    }
-
-    QString error() const { return m_error; }
-
-private:
-    std::shared_ptr<CallbackState> m_state;
-    UInt64 m_total = 0;
-    QString m_error;
-};
-
-class UpdateCallback final : public IFolderArchiveUpdateCallback,
-                             public ICryptoGetTextPassword,
-                             public ICryptoGetTextPassword2,
-                             public CMyUnknownImp
-{
-    Z7_COM_QI_BEGIN2(IFolderArchiveUpdateCallback)
-    Z7_COM_QI_ENTRY(ICryptoGetTextPassword)
-    Z7_COM_QI_ENTRY(ICryptoGetTextPassword2)
-    Z7_COM_QI_END
-    Z7_COM_ADDREF_RELEASE
-
-public:
-    explicit UpdateCallback(std::shared_ptr<CallbackState> state)
-        : m_state(std::move(state))
-    {
-    }
-
-    HRESULT SetTotal(UInt64 total) throw() override
-    {
-        m_total = total;
-        m_state->report(0, total);
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT SetCompleted(const UInt64 *completed) throw() override
-    {
-        if (completed)
-            m_state->report(*completed, m_total);
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT CompressOperation(const wchar_t *) throw() override
-    {
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT DeleteOperation(const wchar_t *) throw() override
-    {
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT OperationResult(Int32 result) throw() override
-    {
-        if (result != NArchive::NExtract::NOperationResult::kOK && m_error.isEmpty())
-            m_error = QStringLiteral("7-Zip could not update an item (result %1).").arg(result);
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT UpdateErrorMessage(const wchar_t *message) throw() override
-    {
-        if (message && m_error.isEmpty())
-            m_error = QString::fromWCharArray(message);
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT SetNumFiles(UInt64 files) throw() override
-    {
-        m_state->report(0, files);
-        return m_state->isCanceled() ? E_ABORT : S_OK;
-    }
-
-    HRESULT CryptoGetTextPassword(BSTR *password) throw() override
-    {
-        return m_state->getPassword(password);
-    }
-
-    HRESULT CryptoGetTextPassword2(Int32 *isDefined, BSTR *password) throw() override
-    {
-        return m_state->getPassword2(isDefined, password);
-    }
-
-    QString error() const { return m_error; }
-
-private:
-    std::shared_ptr<CallbackState> m_state;
-    UInt64 m_total = 0;
-    QString m_error;
 };
 
 struct ArchiveLayer
 {
-    CMyComPtr<IInFolderArchive> agent;
-    CMyComPtr<IOutFolderArchive> updater;
-    CAgent *agentSpec = nullptr;
+    CMyComPtr<IInArchive> archive;
     CMyComPtr<IInStream> input;
     CMyComPtr<IArchiveOpenCallback> openCallback;
-    CMyComPtr<IFolderFolder> folder;
-    CMyComPtr<IFolderGetItemName> itemNames;
-    CMyComPtr<IArchiveFolderInternal> internalFolder;
+    CMyComPtr<IInArchiveGetStream> getStream;
     QString inputPath;
+    int formatIndex = -1;
     int parentItemIndex = -1;
 
     ~ArchiveLayer()
     {
-        if (agent)
-            agent->Close();
+        if (archive)
+            archive->Close();
     }
 };
 
@@ -529,6 +427,16 @@ struct ArchiveSession
     {
         return layers.empty() ? nullptr : layers.back().get();
     }
+};
+
+struct UpdateItem
+{
+    QString path;
+    QString sourcePath;
+    int archiveIndex = -1;
+    bool isDirectory = false;
+    bool newData = false;
+    bool newProperties = false;
 };
 
 bool makeInputStream(const QString &path, CMyComPtr<IInStream> &input)
@@ -553,12 +461,20 @@ bool makeOutputStream(const QString &path, CMyComPtr<IOutStream> &output)
     return true;
 }
 
+void setExternalCodecs(IUnknown *handler)
+{
+    CMyComPtr<ISetCompressCodecsInfo> setCodecs;
+    handler->QueryInterface(IID_ISetCompressCodecsInfo, reinterpret_cast<void **>(&setCodecs));
+    if (setCodecs)
+        setCodecs->SetCompressCodecsInfo(g_CodecsObj);
+}
+
 bool openLayer(const QString &path, const QString &streamPath,
                const std::shared_ptr<CallbackState> &state,
                ArchiveLayer &layer, QString &error)
 {
-    if (LoadGlobalCodecs() != S_OK || !g_CodecsObj || g_CodecsObj->Formats.IsEmpty()) {
-        error = QStringLiteral("The upstream 7-Zip Agent could not load its archive codecs.");
+    if (loadCodecs() != S_OK || !g_CodecsObj || g_CodecsObj->Formats.IsEmpty()) {
+        error = QStringLiteral("The 7-Zip archive codecs could not be loaded.");
         return false;
     }
     if (!makeInputStream(streamPath, layer.input)) {
@@ -569,61 +485,62 @@ bool openLayer(const QString &path, const QString &streamPath,
     auto *callback = new ArchiveOpenCallback(state);
     layer.openCallback = static_cast<IArchiveOpenCallback *>(callback);
 
-    auto *agent = new CAgent;
-    layer.agent = static_cast<IInFolderArchive *>(agent);
-    layer.agent.QueryInterface(IID_IOutFolderArchive, &layer.updater);
-    layer.agentSpec = agent;
-
     const std::wstring archiveName = path.toStdWString();
-    const HRESULT openResult = layer.agent->Open(
-        layer.input, archiveName.c_str(), L"", nullptr, layer.openCallback);
-    if (openResult != S_OK) {
-        error = state->isCanceled() ? QStringLiteral("Operation canceled.")
-            : openResult == S_FALSE
-            ? QStringLiteral("The file is not a supported archive or its format is unavailable.")
-            : formatError(openResult);
-        return false;
+    const int preferred = g_CodecsObj->FindFormatForArchiveName(archiveName.c_str());
+    std::vector<unsigned> candidates;
+    if (preferred >= 0)
+        candidates.push_back(static_cast<unsigned>(preferred));
+    for (unsigned index = 0; index < g_CodecsObj->Formats.Size(); ++index) {
+        if (static_cast<int>(index) != preferred)
+            candidates.push_back(index);
     }
 
-    agent->_progress_ArchiveOpenCallback_for_Open = layer.openCallback;
-    agent->_progress_for_Open = static_cast<IProgress *>(callback);
-    const HRESULT bindResult = layer.agent->BindToRootFolder(&layer.folder);
-    agent->_progress_ArchiveOpenCallback_for_Open = nullptr;
-    agent->_progress_for_Open = nullptr;
-    if (bindResult != S_OK || !layer.folder) {
-        error = state->isCanceled() ? QStringLiteral("Operation canceled.")
-            : bindResult == S_OK
-            ? QStringLiteral("The 7-Zip Agent did not provide an archive folder.")
-            : formatError(bindResult);
-        return false;
-    }
+    HRESULT lastResult = S_FALSE;
+    for (unsigned index : candidates) {
+        UInt64 position = 0;
+        if (layer.input->Seek(0, STREAM_SEEK_SET, &position) != S_OK) {
+            error = QStringLiteral("Could not rewind archive stream.");
+            return false;
+        }
 
-    layer.folder.QueryInterface(IID_IFolderGetItemName, &layer.itemNames);
-    layer.folder.QueryInterface(IID_IArchiveFolderInternal, &layer.internalFolder);
-
-    CMyComPtr<IFolderSetFlatMode> flatMode;
-    layer.folder.QueryInterface(IID_IFolderSetFlatMode, &flatMode);
-    if (flatMode) {
-        const HRESULT flatResult = flatMode->SetFlatMode(1);
-        if (flatResult != S_OK) {
-            error = formatError(flatResult);
+        CMyComPtr<IInArchive> candidate;
+        const HRESULT createResult = g_CodecsObj->CreateInArchive(index, candidate);
+        if (createResult != S_OK) {
+            lastResult = createResult;
+            continue;
+        }
+        setExternalCodecs(candidate);
+        const HRESULT openResult = candidate->Open(
+            layer.input, nullptr, layer.openCallback);
+        if (openResult == S_OK) {
+            layer.archive = candidate;
+            layer.formatIndex = static_cast<int>(index);
+            layer.archive.QueryInterface(IID_IInArchiveGetStream, &layer.getStream);
+            layer.inputPath = streamPath;
+            return true;
+        }
+        candidate->Close();
+        lastResult = openResult;
+        if (state->isCanceled()) {
+            error = QStringLiteral("Operation canceled.");
+            return false;
+        }
+        if (openResult != S_FALSE && static_cast<int>(index) == preferred) {
+            error = formatError(openResult);
             return false;
         }
     }
-    const HRESULT loadResult = layer.folder->LoadItems();
-    if (loadResult != S_OK) {
-        error = formatError(loadResult);
-        return false;
-    }
-    layer.inputPath = streamPath;
-    return true;
+    error = lastResult == S_FALSE
+        ? QStringLiteral("The file is not a supported archive or its format is unavailable.")
+        : formatError(lastResult);
+    return false;
 }
 
 bool readEntries(ArchiveLayer &layer, QVector<ArchiveEntry> &entries,
                  QString &error, const std::shared_ptr<CallbackState> &state)
 {
     UInt32 count = 0;
-    const HRESULT countResult = layer.folder->GetNumberOfItems(&count);
+    const HRESULT countResult = layer.archive->GetNumberOfItems(&count);
     if (countResult != S_OK) {
         error = formatError(countResult);
         return false;
@@ -645,43 +562,26 @@ bool readEntries(ArchiveLayer &layer, QVector<ArchiveEntry> &entries,
 
         ArchiveEntry entry;
         entry.archiveIndex = index;
-        entry.path = getStringProperty(layer.folder, index, kpidPath);
-        if (entry.path.isEmpty() && layer.itemNames) {
-            const wchar_t *name = nullptr;
-            const wchar_t *prefix = nullptr;
-            unsigned nameLength = 0;
-            unsigned prefixLength = 0;
-            const HRESULT nameResult =
-                layer.itemNames->GetItemName(index, &name, &nameLength);
-            const HRESULT prefixResult =
-                layer.itemNames->GetItemPrefix(index, &prefix, &prefixLength);
-            if (nameResult != S_OK || prefixResult != S_OK) {
-                error = formatError(nameResult != S_OK ? nameResult : prefixResult);
-                return false;
-            }
-            entry.path = QString::fromWCharArray(prefix, static_cast<qsizetype>(prefixLength))
-                + QString::fromWCharArray(name, static_cast<qsizetype>(nameLength));
-        } else if (entry.path.isEmpty()) {
-            entry.path = getStringProperty(layer.folder, index, kpidName);
-        }
-        entry.path = cleanMemberPath(entry.path);
+        entry.path = cleanMemberPath(getStringProperty(layer.archive, index, kpidPath));
+        if (entry.path.isEmpty())
+            entry.path = cleanMemberPath(getStringProperty(layer.archive, index, kpidName));
         if (entry.path.isEmpty())
             continue;
-        entry.size = getUnsignedProperty(layer.folder, index, kpidSize);
-        entry.isDirectory = getBoolProperty(layer.folder, index, kpidIsDir);
-        entry.modified = getDateProperty(layer.folder, index);
-        const quint64 attributes = getUnsignedProperty(layer.folder, index, kpidPosixAttrib);
+        entry.size = getUnsignedProperty(layer.archive, index, kpidSize);
+        entry.isDirectory = getBoolProperty(layer.archive, index, kpidIsDir);
+        entry.modified = getDateProperty(layer.archive, index);
+        const quint64 attributes = getUnsignedProperty(layer.archive, index, kpidPosixAttrib);
         entry.attributes = attributes
             ? QString::number(attributes, 8)
-            : QString::number(getUnsignedProperty(layer.folder, index, kpidAttrib), 8);
-        const quint64 crc = getUnsignedProperty(layer.folder, index, kpidCRC);
+            : QString::number(getUnsignedProperty(layer.archive, index, kpidAttrib), 8);
+        const quint64 crc = getUnsignedProperty(layer.archive, index, kpidCRC);
         if (crc)
             entry.crc = QStringLiteral("%1").arg(crc, 8, 16, QLatin1Char('0')).toUpper();
-        const QString symLink = getStringProperty(layer.folder, index, kpidSymLink);
-        const QString hardLink = getStringProperty(layer.folder, index, kpidHardLink);
+        const QString symLink = getStringProperty(layer.archive, index, kpidSymLink);
+        const QString hardLink = getStringProperty(layer.archive, index, kpidHardLink);
         entry.safePath = SevenZipBackend::isSafeMemberPath(entry.path)
             && symLink.isEmpty() && hardLink.isEmpty()
-            && getUnsignedProperty(layer.folder, index, kpidNtReparse) == 0;
+            && getUnsignedProperty(layer.archive, index, kpidNtReparse) == 0;
         entries.push_back(std::move(entry));
     }
     return true;
@@ -692,15 +592,14 @@ bool spoolMember(ArchiveLayer &layer, UInt32 itemIndex, QTemporaryFile &destinat
                  QString &error)
 {
     streamUnavailable = false;
-    CMyComPtr<IInArchiveGetStream> getStream;
-    layer.folder.QueryInterface(IID_IInArchiveGetStream, &getStream);
-    if (!getStream) {
+    if (!layer.getStream) {
+        streamUnavailable = true;
         error = QStringLiteral("This archive format cannot stream nested archive members.");
         return false;
     }
 
     CMyComPtr<ISequentialInStream> input;
-    const HRESULT streamResult = getStream->GetStream(itemIndex, &input);
+    const HRESULT streamResult = layer.getStream->GetStream(itemIndex, &input);
     if (streamResult != S_OK || !input) {
         streamUnavailable = streamResult == S_OK && !input;
         error = streamResult == S_OK
@@ -708,7 +607,6 @@ bool spoolMember(ArchiveLayer &layer, UInt32 itemIndex, QTemporaryFile &destinat
             : formatError(streamResult);
         return false;
     }
-
     if (!destination.open()) {
         error = QStringLiteral("Could not create temporary storage for a nested archive.");
         return false;
@@ -716,7 +614,7 @@ bool spoolMember(ArchiveLayer &layer, UInt32 itemIndex, QTemporaryFile &destinat
 
     QByteArray buffer(1024 * 1024, Qt::Uninitialized);
     UInt64 completed = 0;
-    const quint64 total = getUnsignedProperty(layer.folder, itemIndex, kpidSize);
+    const quint64 total = getUnsignedProperty(layer.archive, itemIndex, kpidSize);
     for (;;) {
         if (state->isCanceled()) {
             error = QStringLiteral("Operation canceled.");
@@ -745,10 +643,116 @@ bool spoolMember(ArchiveLayer &layer, UInt32 itemIndex, QTemporaryFile &destinat
     return true;
 }
 
-bool extractMemberToTemp(ArchiveLayer &layer, UInt32 itemIndex, const QString &memberPath,
-                        const std::shared_ptr<CallbackState> &state,
-                        std::unique_ptr<QTemporaryDir> &temporaryDirectory,
-                        QString &outputPath, QString &error)
+class ExtractCallback final : public IArchiveExtractCallback,
+                              public ICryptoGetTextPassword,
+                              public CMyUnknownImp
+{
+    Z7_COM_QI_BEGIN2(IArchiveExtractCallback)
+    Z7_COM_QI_ENTRY(ICryptoGetTextPassword)
+    Z7_COM_QI_END
+    Z7_COM_ADDREF_RELEASE
+
+public:
+    ExtractCallback(std::shared_ptr<CallbackState> state, QString destination,
+                    const QVector<ArchiveEntry> &entries, bool testOnly)
+        : m_state(std::move(state)), m_destination(std::move(destination)),
+          m_testOnly(testOnly)
+    {
+        for (const ArchiveEntry &entry : entries)
+            m_entries.insert(entry.archiveIndex, entry);
+    }
+
+    HRESULT SetTotal(UInt64 total) throw() override
+    {
+        m_total = total;
+        m_state->report(0, total);
+        return m_state->isCanceled() ? E_ABORT : S_OK;
+    }
+
+    HRESULT SetCompleted(const UInt64 *completed) throw() override
+    {
+        if (completed)
+            m_state->report(*completed, m_total);
+        return m_state->isCanceled() ? E_ABORT : S_OK;
+    }
+
+    HRESULT GetStream(UInt32 index, ISequentialOutStream **stream,
+                      Int32 askMode) throw() override
+    {
+        if (!stream)
+            return E_INVALIDARG;
+        *stream = nullptr;
+        if (m_state->isCanceled())
+            return E_ABORT;
+        if (m_testOnly || askMode != NArchive::NExtract::NAskMode::kExtract)
+            return S_OK;
+
+        const auto it = m_entries.constFind(index);
+        if (it == m_entries.cend()) {
+            m_error = QStringLiteral("7-Zip requested an unknown archive item.");
+            return E_FAIL;
+        }
+        const QString target = QDir::cleanPath(QDir(m_destination).filePath(it->path));
+        if (it->isDirectory) {
+            if (!QDir().mkpath(target)) {
+                m_error = QStringLiteral("Could not create extraction directory: %1").arg(target);
+                return E_FAIL;
+            }
+            return S_OK;
+        }
+        if (QFileInfo::exists(target))
+            return S_OK;
+        if (!QDir().mkpath(QFileInfo(target).absolutePath())) {
+            m_error = QStringLiteral("Could not create extraction directory for: %1")
+                          .arg(target);
+            return E_FAIL;
+        }
+
+        auto *output = new QtOutputStream(target);
+        if (!output->isOpen()) {
+            delete output;
+            m_error = QStringLiteral("Could not create extracted file: %1").arg(target);
+            return E_FAIL;
+        }
+        CMyComPtr<ISequentialOutStream> outputRef =
+            static_cast<ISequentialOutStream *>(output);
+        *stream = outputRef.Detach();
+        return S_OK;
+    }
+
+    HRESULT PrepareOperation(Int32 askMode) throw() override
+    {
+        Q_UNUSED(askMode)
+        return m_state->isCanceled() ? E_ABORT : S_OK;
+    }
+
+    HRESULT SetOperationResult(Int32 result) throw() override
+    {
+        if (result != NArchive::NExtract::NOperationResult::kOK && m_error.isEmpty())
+            m_error = QStringLiteral("7-Zip could not process an item (result %1).").arg(result);
+        return m_state->isCanceled() ? E_ABORT : S_OK;
+    }
+
+    HRESULT CryptoGetTextPassword(BSTR *password) throw() override
+    {
+        return m_state->getPassword(password);
+    }
+
+    QString error() const { return m_error; }
+
+private:
+    std::shared_ptr<CallbackState> m_state;
+    QString m_destination;
+    QHash<UInt32, ArchiveEntry> m_entries;
+    UInt64 m_total = 0;
+    bool m_testOnly = false;
+    QString m_error;
+};
+
+bool extractToTemp(ArchiveLayer &layer, UInt32 itemIndex, const QString &memberPath,
+                   const std::shared_ptr<CallbackState> &state,
+                   std::unique_ptr<QTemporaryDir> &temporaryDirectory,
+                   QString &outputPath, QString &error)
 {
     temporaryDirectory = std::make_unique<QTemporaryDir>();
     if (!temporaryDirectory->isValid()) {
@@ -756,20 +760,14 @@ bool extractMemberToTemp(ArchiveLayer &layer, UInt32 itemIndex, const QString &m
         return false;
     }
 
-    CMyComPtr<IArchiveFolder> archiveFolder;
-    layer.folder.QueryInterface(IID_IArchiveFolder, &archiveFolder);
-    if (!archiveFolder) {
-        error = QStringLiteral("This archive cannot extract nested archive members.");
-        return false;
-    }
-
-    auto *callback = new ExtractCallback(state);
-    CMyComPtr<IFolderArchiveExtractCallback> callbackRef =
-        static_cast<IFolderArchiveExtractCallback *>(callback);
-    const std::wstring destination = temporaryDirectory->path().toStdWString();
-    const HRESULT result = archiveFolder->Extract(
-        &itemIndex, 1, 0, 0, NExtract::NPathMode::kFullPaths,
-        NExtract::NOverwriteMode::kOverwrite, destination.c_str(), 0, callbackRef);
+    ArchiveEntry entry;
+    entry.archiveIndex = itemIndex;
+    entry.path = memberPath;
+    QVector<ArchiveEntry> entries{entry};
+    auto *callback = new ExtractCallback(state, temporaryDirectory->path(), entries, false);
+    CMyComPtr<IArchiveExtractCallback> callbackRef =
+        static_cast<IArchiveExtractCallback *>(callback);
+    const HRESULT result = layer.archive->Extract(&itemIndex, 1, 0, callbackRef);
     if (state->isCanceled()) {
         error = QStringLiteral("Operation canceled.");
         return false;
@@ -825,19 +823,18 @@ bool openSession(const ArchiveLocation &location, ArchiveSession &session,
             session.nestedFiles.push_back(std::move(tempFile));
         } else if (streamUnavailable) {
             std::unique_ptr<QTemporaryDir> temporaryDirectory;
-            if (!extractMemberToTemp(*parent, it->archiveIndex, wanted, state,
-                                     temporaryDirectory, tempPath, error))
+            if (!extractToTemp(*parent, it->archiveIndex, wanted, state,
+                               temporaryDirectory, tempPath, error))
                 return false;
             session.nestedDirectories.push_back(std::move(temporaryDirectory));
         } else {
             return false;
         }
-        const int parentIndex = static_cast<int>(it->archiveIndex);
 
         auto nestedLayer = std::make_unique<ArchiveLayer>();
         if (!openLayer(wanted, tempPath, state, *nestedLayer, error))
             return false;
-        nestedLayer->parentItemIndex = parentIndex;
+        nestedLayer->parentItemIndex = static_cast<int>(it->archiveIndex);
         session.layers.push_back(std::move(nestedLayer));
     }
     return true;
@@ -908,14 +905,8 @@ bool validateExtractTargets(const QVector<ArchiveEntry> &entries, const QVector<
         for (qsizetype i = 0; i < components.size(); ++i) {
             current = QDir(current).filePath(components.at(i));
             const QFileInfo component(current);
-            if (component.isSymLink()
-                && (i + 1 < components.size() || entry.isDirectory)) {
+            if (component.isSymLink()) {
                 error = QStringLiteral("Extraction through an existing symbolic link is blocked: %1")
-                            .arg(current);
-                return false;
-            }
-            if (component.isSymLink() && i + 1 == components.size()) {
-                error = QStringLiteral("Extraction to an existing symbolic link is blocked: %1")
                             .arg(current);
                 return false;
             }
@@ -923,6 +914,152 @@ bool validateExtractTargets(const QVector<ArchiveEntry> &entries, const QVector<
     }
     return true;
 }
+
+class UpdateCallback final : public IArchiveUpdateCallback,
+                             public ICryptoGetTextPassword,
+                             public ICryptoGetTextPassword2,
+                             public CMyUnknownImp
+{
+    Z7_COM_QI_BEGIN2(IArchiveUpdateCallback)
+    Z7_COM_QI_ENTRY(ICryptoGetTextPassword)
+    Z7_COM_QI_ENTRY(ICryptoGetTextPassword2)
+    Z7_COM_QI_END
+    Z7_COM_ADDREF_RELEASE
+
+public:
+    UpdateCallback(std::shared_ptr<CallbackState> state, const std::vector<UpdateItem> &items)
+        : m_state(std::move(state)), m_items(items)
+    {
+    }
+
+    HRESULT SetTotal(UInt64 total) throw() override
+    {
+        m_total = total;
+        m_state->report(0, total);
+        return m_state->isCanceled() ? E_ABORT : S_OK;
+    }
+
+    HRESULT SetCompleted(const UInt64 *completed) throw() override
+    {
+        if (completed)
+            m_state->report(*completed, m_total);
+        return m_state->isCanceled() ? E_ABORT : S_OK;
+    }
+
+    HRESULT GetUpdateItemInfo(UInt32 index, Int32 *newData, Int32 *newProps,
+                              UInt32 *indexInArchive) throw() override
+    {
+        if (!newData || !newProps || !indexInArchive || index >= m_items.size())
+            return E_INVALIDARG;
+        const UpdateItem &item = m_items[index];
+        *newData = item.newData ? 1 : 0;
+        *newProps = item.newProperties ? 1 : 0;
+        *indexInArchive = item.archiveIndex >= 0
+            ? static_cast<UInt32>(item.archiveIndex) : static_cast<UInt32>(-1);
+        return S_OK;
+    }
+
+    HRESULT GetProperty(UInt32 index, PROPID propertyId, PROPVARIANT *value) throw() override
+    {
+        if (!value || index >= m_items.size())
+            return E_INVALIDARG;
+        const UpdateItem &item = m_items[index];
+        CPropVariant property;
+        const QFileInfo info(item.sourcePath);
+        switch (propertyId) {
+        case kpidPath:
+            property = item.path.toStdWString().c_str();
+            break;
+        case kpidIsDir:
+            property = item.isDirectory;
+            break;
+        case kpidSize:
+            property = static_cast<UInt64>(item.isDirectory ? 0 : info.size());
+            break;
+        case kpidMTime: {
+            const QDateTime modified = info.lastModified().toUTC();
+            if (modified.isValid()) {
+                constexpr quint64 windowsEpochOffset = 116444736000000000ULL;
+                const quint64 ticks = static_cast<quint64>(modified.toMSecsSinceEpoch())
+                    * 10000ULL + windowsEpochOffset;
+                FILETIME time;
+                time.dwLowDateTime = static_cast<DWORD>(ticks);
+                time.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+                property = time;
+            }
+            break;
+        }
+        case kpidPosixAttrib: {
+            UInt32 mode = item.isDirectory ? 0040000 : 0100000;
+            const QFile::Permissions permissions = info.permissions();
+            if (permissions.testFlag(QFile::ReadOwner)) mode |= 0400;
+            if (permissions.testFlag(QFile::WriteOwner)) mode |= 0200;
+            if (permissions.testFlag(QFile::ExeOwner)) mode |= 0100;
+            if (permissions.testFlag(QFile::ReadGroup)) mode |= 0040;
+            if (permissions.testFlag(QFile::WriteGroup)) mode |= 0020;
+            if (permissions.testFlag(QFile::ExeGroup)) mode |= 0010;
+            if (permissions.testFlag(QFile::ReadOther)) mode |= 0004;
+            if (permissions.testFlag(QFile::WriteOther)) mode |= 0002;
+            if (permissions.testFlag(QFile::ExeOther)) mode |= 0001;
+            property = mode;
+            break;
+        }
+        case kpidAttrib:
+            property = static_cast<UInt32>(
+                item.isDirectory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL);
+            break;
+        default:
+            break;
+        }
+        return property.Detach(value);
+    }
+
+    HRESULT GetStream(UInt32 index, ISequentialInStream **stream) throw() override
+    {
+        if (!stream || index >= m_items.size())
+            return E_INVALIDARG;
+        *stream = nullptr;
+        if (m_state->isCanceled())
+            return E_ABORT;
+        const UpdateItem &item = m_items[index];
+        if (!item.newData || item.isDirectory)
+            return S_OK;
+        auto *input = new QtInputStream(item.sourcePath);
+        if (!input->isOpen()) {
+            delete input;
+            m_error = QStringLiteral("Could not open input file: %1").arg(item.sourcePath);
+            return E_FAIL;
+        }
+        CMyComPtr<ISequentialInStream> inputRef = static_cast<ISequentialInStream *>(input);
+        *stream = inputRef.Detach();
+        return S_OK;
+    }
+
+    HRESULT SetOperationResult(Int32 result) throw() override
+    {
+        if (result != NArchive::NExtract::NOperationResult::kOK && m_error.isEmpty())
+            m_error = QStringLiteral("7-Zip could not update an item (result %1).").arg(result);
+        return m_state->isCanceled() ? E_ABORT : S_OK;
+    }
+
+    HRESULT CryptoGetTextPassword(BSTR *password) throw() override
+    {
+        return m_state->getPassword(password);
+    }
+
+    HRESULT CryptoGetTextPassword2(Int32 *isDefined, BSTR *password) throw() override
+    {
+        return m_state->getPassword2(isDefined, password);
+    }
+
+    QString error() const { return m_error; }
+
+private:
+    std::shared_ptr<CallbackState> m_state;
+    const std::vector<UpdateItem> &m_items;
+    UInt64 m_total = 0;
+    QString m_error;
+};
 
 QString temporaryArchivePath(const QString &archivePath)
 {
@@ -960,20 +1097,69 @@ bool replaceFile(const QString &temporaryPath, const QString &destination,
     return true;
 }
 
-int findFormatIndex(const QString &format, QString &error)
+bool rewriteArchive(ArchiveLayer *layer, int formatIndex,
+                    const std::vector<UpdateItem> &items, const QString &temporaryPath,
+                    const std::shared_ptr<CallbackState> &state, QString &error)
 {
-    if (LoadGlobalCodecs() != S_OK || !g_CodecsObj) {
-        error = QStringLiteral("The upstream 7-Zip Agent could not load its archive codecs.");
-        return -1;
+    CMyComPtr<IOutArchive> outArchive;
+    if (layer) {
+        layer->archive.QueryInterface(IID_IOutArchive, &outArchive);
+        if (!outArchive) {
+            error = QStringLiteral("This archive format does not support updates.");
+            return false;
+        }
+    } else {
+        const HRESULT createResult = g_CodecsObj->CreateOutArchive(
+            static_cast<unsigned>(formatIndex), outArchive);
+        if (createResult != S_OK) {
+            error = formatError(createResult);
+            return false;
+        }
+        setExternalCodecs(outArchive);
     }
-    for (UInt32 index = 0; index < g_CodecsObj->Formats.Size(); ++index) {
-        const CArcInfoEx &info = g_CodecsObj->Formats[index];
-        if (info.Name.IsEqualTo_NoCase(format.toStdWString().c_str())
-            && info.UpdateEnabled)
-            return static_cast<int>(index);
+
+    CMyComPtr<ISetProperties> setProperties;
+    outArchive.QueryInterface(IID_ISetProperties, &setProperties);
+    if (setProperties) {
+        const HRESULT propertyResult = setProperties->SetProperties(nullptr, nullptr, 0);
+        if (propertyResult != S_OK) {
+            error = formatError(propertyResult);
+            return false;
+        }
     }
-    error = QStringLiteral("The linked 7-Zip build cannot create %1 archives.").arg(format);
-    return -1;
+
+    CMyComPtr<IOutStream> output;
+    if (!makeOutputStream(temporaryPath, output)) {
+        error = QStringLiteral("Could not create temporary archive data.");
+        return false;
+    }
+    auto *callback = new UpdateCallback(state, items);
+    CMyComPtr<IArchiveUpdateCallback> callbackRef =
+        static_cast<IArchiveUpdateCallback *>(callback);
+    const HRESULT result = outArchive->UpdateItems(
+        output, static_cast<UInt32>(items.size()), callbackRef);
+    if (state->isCanceled()) {
+        error = QStringLiteral("Operation canceled.");
+        output.Release();
+        QFile::remove(temporaryPath);
+        return false;
+    }
+    if (result != S_OK || !callback->error().isEmpty()) {
+        error = callback->error().isEmpty() ? formatError(result) : callback->error();
+        output.Release();
+        QFile::remove(temporaryPath);
+        return false;
+    }
+    CMyComPtr<IOutStreamFinish> finish;
+    output.QueryInterface(IID_IOutStreamFinish, &finish);
+    if (finish && finish->OutStreamFinish() != S_OK) {
+        error = QStringLiteral("Could not flush temporary archive data.");
+        output.Release();
+        QFile::remove(temporaryPath);
+        return false;
+    }
+    output.Release();
+    return true;
 }
 
 bool makeRelativeInputList(const QStringList &sourcePaths, const QString &baseDirectory,
@@ -1014,6 +1200,63 @@ bool makeRelativeInputList(const QStringList &sourcePaths, const QString &baseDi
     return true;
 }
 
+bool collectUpdateItems(const QStringList &relativePaths, const QString &baseDirectory,
+                        std::vector<UpdateItem> &items, QString &error)
+{
+    QSet<QString> seen;
+    auto append = [&](const QString &source, const QString &relative) {
+        const QString normalized = cleanMemberPath(relative);
+        if (seen.contains(normalized))
+            return true;
+        const QFileInfo info(source);
+        if (!info.exists() || info.isSymLink()) {
+            error = QStringLiteral("Input is missing or is a symbolic link: %1").arg(source);
+            return false;
+        }
+        UpdateItem item;
+        item.path = normalized;
+        item.sourcePath = info.absoluteFilePath();
+        item.isDirectory = info.isDir();
+        item.newData = true;
+        item.newProperties = true;
+        seen.insert(normalized);
+        items.push_back(std::move(item));
+        return true;
+    };
+
+    for (const QString &relative : relativePaths) {
+        const QString source = QDir(baseDirectory).absoluteFilePath(relative);
+        if (!append(source, relative))
+            return false;
+        if (!QFileInfo(source).isDir())
+            continue;
+        QDirIterator iterator(source, QDir::AllEntries | QDir::NoDotAndDotDot
+                                       | QDir::Hidden | QDir::System,
+                              QDirIterator::Subdirectories);
+        while (iterator.hasNext()) {
+            const QString child = iterator.next();
+            const QString childRelative = QDir(baseDirectory).relativeFilePath(child);
+            if (!append(child, childRelative))
+                return false;
+        }
+    }
+    return true;
+}
+
+int findFormatIndex(const QString &format, QString &error)
+{
+    if (loadCodecs() != S_OK || !g_CodecsObj) {
+        error = QStringLiteral("The 7-Zip archive codecs could not be loaded.");
+        return -1;
+    }
+    const int index = g_CodecsObj->FindOutFormatFromName(format.toStdWString().c_str());
+    if (index < 0) {
+        error = QStringLiteral("The linked 7-Zip build cannot create %1 archives.").arg(format);
+        return -1;
+    }
+    return index;
+}
+
 std::shared_ptr<CallbackState> makeState(
     const std::atomic_bool &cancel,
     const SevenZipBackend::ProgressCallback &progress,
@@ -1045,20 +1288,11 @@ ArchiveOperationResult runExtract(
     if (!testOnly && !validateExtractTargets(entries, indices, destination, error))
         return {false, false, error};
 
-    CMyComPtr<IArchiveFolder> archiveFolder;
-    layer->folder.QueryInterface(IID_IArchiveFolder, &archiveFolder);
-    if (!archiveFolder)
-        return {false, false, QStringLiteral("The 7-Zip Agent folder cannot extract items.")};
-
-    auto *callback = new ExtractCallback(state);
-    CMyComPtr<IFolderArchiveExtractCallback> callbackRef =
-        static_cast<IFolderArchiveExtractCallback *>(callback);
-
-    const std::wstring outputPath = testOnly ? std::wstring() : destination.toStdWString();
-    const HRESULT result = archiveFolder->Extract(
-        indices.constData(), static_cast<UInt32>(indices.size()), 0, 0,
-        NExtract::NPathMode::kFullPaths, NExtract::NOverwriteMode::kSkip,
-        outputPath.c_str(), testOnly ? 1 : 0, callbackRef);
+    auto *callback = new ExtractCallback(state, destination, entries, testOnly);
+    CMyComPtr<IArchiveExtractCallback> callbackRef =
+        static_cast<IArchiveExtractCallback *>(callback);
+    const HRESULT result = layer->archive->Extract(
+        indices.constData(), static_cast<UInt32>(indices.size()), testOnly ? 1 : 0, callbackRef);
     if (state->isCanceled())
         return {false, true, callback->error().isEmpty()
                                 ? QStringLiteral("Operation canceled.")
@@ -1069,39 +1303,42 @@ ArchiveOperationResult runExtract(
     return {true, false, {}};
 }
 
-bool propagateNestedUpdate(ArchiveSession &session,
-                           const std::shared_ptr<CallbackState> &state,
-                           QString &error)
+bool propagateNestedUpdate(ArchiveSession &session, QString &currentPath,
+                           const std::shared_ptr<CallbackState> &state, QString &error)
 {
     for (qsizetype layerIndex = static_cast<qsizetype>(session.layers.size()) - 1;
          layerIndex > 0; --layerIndex) {
         ArchiveLayer &parent = *session.layers.at(static_cast<size_t>(layerIndex - 1));
         ArchiveLayer &child = *session.layers.at(static_cast<size_t>(layerIndex));
-        if (child.parentItemIndex < 0 || child.inputPath.isEmpty()) {
+        if (child.parentItemIndex < 0 || currentPath.isEmpty()) {
             error = QStringLiteral("Could not locate the nested archive parent item.");
             return false;
         }
 
-        CMyComPtr<IFolderOperations> operations;
-        parent.folder.QueryInterface(IID_IFolderOperations, &operations);
-        if (!operations) {
-            error = QStringLiteral("The parent archive does not support item updates.");
+        QVector<ArchiveEntry> entries;
+        if (!readEntries(parent, entries, error, state))
             return false;
+        std::vector<UpdateItem> items;
+        items.reserve(static_cast<size_t>(entries.size()));
+        for (const ArchiveEntry &entry : entries) {
+            UpdateItem item;
+            item.path = entry.path;
+            item.archiveIndex = static_cast<int>(entry.archiveIndex);
+            if (item.archiveIndex == child.parentItemIndex) {
+                item.sourcePath = currentPath;
+                item.isDirectory = false;
+                item.newData = true;
+                item.newProperties = true;
+            }
+            items.push_back(std::move(item));
         }
-        auto *callback = new UpdateCallback(state);
-        CMyComPtr<IFolderArchiveUpdateCallback> callbackRef =
-            static_cast<IFolderArchiveUpdateCallback *>(callback);
-        const std::wstring childPath = child.inputPath.toStdWString();
-        const HRESULT result = operations->CopyFromFile(
-            static_cast<UInt32>(child.parentItemIndex), childPath.c_str(), callbackRef);
-        if (state->isCanceled()) {
-            error = QStringLiteral("Operation canceled.");
+
+        const QString updatedPath = temporaryArchivePath(parent.inputPath);
+        if (!rewriteArchive(&parent, parent.formatIndex, items, updatedPath, state, error))
             return false;
-        }
-        if (result != S_OK || !callback->error().isEmpty()) {
-            error = callback->error().isEmpty() ? formatError(result) : callback->error();
-            return false;
-        }
+        if (currentPath != session.layers.back()->inputPath)
+            QFile::remove(currentPath);
+        currentPath = updatedPath;
     }
     return true;
 }
@@ -1110,7 +1347,7 @@ bool propagateNestedUpdate(ArchiveSession &session,
 
 bool SevenZipBackend::isAvailable()
 {
-    return LoadGlobalCodecs() == S_OK && g_CodecsObj && !g_CodecsObj->Formats.IsEmpty();
+    return loadCodecs() == S_OK && g_CodecsObj && !g_CodecsObj->Formats.IsEmpty();
 }
 
 bool SevenZipBackend::isSafeMemberPath(const QString &path)
@@ -1195,59 +1432,18 @@ ArchiveOperationResult SevenZipBackend::createArchive(
     if (formatIndex < 0)
         return {false, false, error};
 
+    std::vector<UpdateItem> items;
+    if (!collectUpdateItems(relativePaths, baseDirectory, items, error))
+        return {false, false, error};
+
     const PasswordCallback passwordProvider = password.isEmpty()
         ? PasswordCallback{}
         : PasswordCallback([password] { return std::optional<QString>(password); });
     const auto state = makeState(cancel, progress, passwordProvider);
-    auto *agentSpec = new CAgent;
-    CMyComPtr<IOutFolderArchive> agent;
-    agent = static_cast<IOutFolderArchive *>(agentSpec);
-
     const QString temporaryPath = temporaryArchivePath(archivePath);
-    CMyComPtr<IOutStream> output;
-    if (!makeOutputStream(temporaryPath, output))
-        return {false, false, QStringLiteral("Could not create temporary archive data.")};
-
-    std::vector<std::wstring> names;
-    std::vector<const wchar_t *> namePointers;
-    names.reserve(static_cast<size_t>(relativePaths.size()));
-    namePointers.reserve(static_cast<size_t>(relativePaths.size()));
-    for (const QString &relative : relativePaths)
-        names.push_back(relative.toStdWString());
-    for (const std::wstring &name : names)
-        namePointers.push_back(name.c_str());
-
-    const std::wstring base = QDir(baseDirectory).absolutePath().toStdWString();
-    HRESULT result = agentSpec->SetFiles(
-        base.c_str(), namePointers.data(), static_cast<UInt32>(namePointers.size()));
-    if (result != S_OK) {
+    if (!rewriteArchive(nullptr, formatIndex, items, temporaryPath, state, error)) {
         QFile::remove(temporaryPath);
-        return {false, false, formatError(result)};
-    }
-
-    auto *callback = new UpdateCallback(state);
-    CMyComPtr<IFolderArchiveUpdateCallback> callbackRef =
-        static_cast<IFolderArchiveUpdateCallback *>(callback);
-
-    Byte stateActions[NUpdateArchive::NPairState::kNumValues];
-    for (unsigned i = 0; i < NUpdateArchive::NPairState::kNumValues; ++i)
-        stateActions[i] = static_cast<Byte>(NUpdateArchive::k_ActionSet_Add.StateActions[i]);
-    result = agentSpec->DoOperation(
-        nullptr, nullptr, g_CodecsObj, formatIndex, output, stateActions, nullptr, callbackRef);
-    if (result == S_OK && callback->error().isEmpty() && !state->isCanceled()) {
-        CMyComPtr<IOutStreamFinish> finish;
-        output.QueryInterface(IID_IOutStreamFinish, &finish);
-        if (finish)
-            result = finish->OutStreamFinish();
-    }
-    output.Release();
-
-    if (state->isCanceled() || result != S_OK || !callback->error().isEmpty()) {
-        QFile::remove(temporaryPath);
-        if (state->isCanceled())
-            return {false, true, QStringLiteral("Operation canceled.")};
-        return {false, false, callback->error().isEmpty()
-                                  ? formatError(result) : callback->error()};
+        return {false, state->isCanceled(), error};
     }
     const bool success = replaceFile(temporaryPath, archivePath, cancel, error);
     QFile::remove(temporaryPath);
@@ -1275,56 +1471,42 @@ ArchiveOperationResult SevenZipBackend::removeEntries(
         return {false, state->isCanceled(), error};
 
     ArchiveLayer *layer = session.current();
-    if (!layer->updater)
+    CMyComPtr<IOutArchive> updater;
+    layer->archive.QueryInterface(IID_IOutArchive, &updater);
+    if (!updater)
         return {false, false, QStringLiteral("This archive format does not support updates.")};
-    const HRESULT setFolderResult = layer->updater->SetFolder(layer->folder);
-    if (setFolderResult != S_OK)
-        return {false, false, formatError(setFolderResult)};
+
     QVector<ArchiveEntry> entries;
     if (!readEntries(*layer, entries, error, state))
         return {false, state->isCanceled(), error};
-
     QVector<UInt32> selected;
     if (!selectEntries(entries, members, selected, error, false))
         return {false, false, error};
-    CUIntVector archiveIndices;
+    QSet<UInt32> removed;
     for (UInt32 index : selected)
-        archiveIndices.Add(index);
-    if (archiveIndices.IsEmpty())
-        return {false, false, QStringLiteral("No archive entries matched the selection.")};
+        removed.insert(index);
 
-    const QString temporaryPath = temporaryArchivePath(layer->inputPath);
-    CMyComPtr<IOutStream> output;
-    if (!makeOutputStream(temporaryPath, output))
-        return {false, false, QStringLiteral("Could not create temporary archive data.")};
-
-    auto *callback = new UpdateCallback(state);
-    CMyComPtr<IFolderArchiveUpdateCallback> callbackRef =
-        static_cast<IFolderArchiveUpdateCallback *>(callback);
-    HRESULT result = layer->updater->DeleteItems(
-        output, archiveIndices.ConstData(), archiveIndices.Size(), callbackRef);
-    if (result == S_OK && callback->error().isEmpty() && !state->isCanceled()) {
-        CMyComPtr<IOutStreamFinish> finish;
-        output.QueryInterface(IID_IOutStreamFinish, &finish);
-        if (finish)
-            result = finish->OutStreamFinish();
+    std::vector<UpdateItem> items;
+    items.reserve(static_cast<size_t>(entries.size() - selected.size()));
+    for (const ArchiveEntry &entry : entries) {
+        if (removed.contains(entry.archiveIndex))
+            continue;
+        UpdateItem item;
+        item.path = entry.path;
+        item.archiveIndex = static_cast<int>(entry.archiveIndex);
+        items.push_back(std::move(item));
     }
-    output.Release();
-
-    if (state->isCanceled() || result != S_OK || !callback->error().isEmpty()) {
+    QString temporaryPath = temporaryArchivePath(layer->inputPath);
+    if (!rewriteArchive(layer, layer->formatIndex, items, temporaryPath, state, error)) {
         QFile::remove(temporaryPath);
-        if (state->isCanceled())
-            return {false, true, QStringLiteral("Operation canceled.")};
-        return {false, false, callback->error().isEmpty()
-                                  ? formatError(result) : callback->error()};
-    }
-
-    if (!replaceFile(temporaryPath, layer->inputPath, cancel, error)) {
-        QFile::remove(temporaryPath);
-        return {false, cancel.load(std::memory_order_relaxed), error};
-    }
-    QFile::remove(temporaryPath);
-    if (!propagateNestedUpdate(session, state, error))
         return {false, state->isCanceled(), error};
-    return {true, false, {}};
+    }
+    if (session.layers.size() > 1
+        && !propagateNestedUpdate(session, temporaryPath, state, error)) {
+        QFile::remove(temporaryPath);
+        return {false, state->isCanceled(), error};
+    }
+    const bool success = replaceFile(temporaryPath, location.path, cancel, error);
+    QFile::remove(temporaryPath);
+    return {success, cancel.load(std::memory_order_relaxed), error};
 }
