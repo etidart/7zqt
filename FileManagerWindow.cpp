@@ -1,5 +1,6 @@
 #include "FileManagerWindow.h"
 
+#include <QAbstractProxyModel>
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
@@ -7,6 +8,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileIconProvider>
 #include <QFileInfo>
 #include <QFileSystemModel>
 #include <QHeaderView>
@@ -39,7 +41,186 @@
 #include <functional>
 #include <memory>
 
+class FileSystemViewModel : public QAbstractProxyModel
+{
+public:
+    static constexpr int ParentEntryRole = Qt::UserRole + 20;
+
+    explicit FileSystemViewModel(QFileSystemModel *source, QObject *parent = nullptr)
+        : QAbstractProxyModel(parent), m_fileSystemModel(source)
+    {
+        setSourceModel(source);
+    }
+
+    void setRootSourceIndex(const QModelIndex &index)
+    {
+        beginResetModel();
+        m_rootSourceIndex = index;
+        endResetModel();
+    }
+
+    void refresh()
+    {
+        beginResetModel();
+        endResetModel();
+    }
+
+    bool hasParentEntry() const
+    {
+        if (!m_rootSourceIndex.isValid())
+            return false;
+        const QString path = QDir::cleanPath(m_fileSystemModel->filePath(m_rootSourceIndex));
+        return path != QDir::cleanPath(QDir::rootPath());
+    }
+
+    QModelIndex mapToSource(const QModelIndex &proxyIndex) const override
+    {
+        if (!proxyIndex.isValid())
+            return {};
+        if (proxyIndex.internalId() == RootItem)
+            return m_rootSourceIndex.siblingAtColumn(proxyIndex.column());
+        if (proxyIndex.internalId() == ParentItem)
+            return {};
+        if (proxyIndex.internalId() == EntryItem) {
+            const int sourceRow = proxyIndex.row() - parentEntryOffset();
+            return sourceRow < 0
+                ? QModelIndex()
+                : sourceModel()->index(sourceRow, proxyIndex.column(), m_rootSourceIndex);
+        }
+        return {};
+    }
+
+    QModelIndex mapFromSource(const QModelIndex &sourceIndex) const override
+    {
+        if (!sourceIndex.isValid())
+            return {};
+        if (sourceIndex == m_rootSourceIndex)
+            return createIndex(0, sourceIndex.column(), RootItem);
+        if (sourceIndex.parent() != m_rootSourceIndex)
+            return {};
+        return createIndex(sourceIndex.row() + parentEntryOffset(),
+                           sourceIndex.column(), EntryItem);
+    }
+
+    QModelIndex index(int row, int column, const QModelIndex &parent = {}) const override
+    {
+        if (!m_rootSourceIndex.isValid() || parent != rootProxyIndex()
+            || column < 0 || column >= columnCount(parent) || row < 0 || row >= rowCount(parent))
+            return {};
+        if (hasParentEntry() && row == 0)
+            return createIndex(row, column, ParentItem);
+        return createIndex(row, column, EntryItem);
+    }
+
+    QModelIndex parent(const QModelIndex &child) const override
+    {
+        if (!child.isValid() || child.internalId() == RootItem)
+            return {};
+        return rootProxyIndex();
+    }
+
+    int rowCount(const QModelIndex &parent = {}) const override
+    {
+        if (!m_rootSourceIndex.isValid())
+            return 0;
+        if (!parent.isValid())
+            return 0;
+        if (parent != rootProxyIndex() || parent.column() != 0)
+            return 0;
+        return sourceModel()->rowCount(m_rootSourceIndex) + parentEntryOffset();
+    }
+
+    int columnCount(const QModelIndex &parent = {}) const override
+    {
+        if (parent.isValid() && parent != rootProxyIndex())
+            return 0;
+        return sourceModel() ? sourceModel()->columnCount(m_rootSourceIndex) : 0;
+    }
+
+    QVariant data(const QModelIndex &proxyIndex, int role = Qt::DisplayRole) const override
+    {
+        if (!proxyIndex.isValid())
+            return {};
+        if (proxyIndex.internalId() == ParentItem) {
+            if (role == ParentEntryRole)
+                return true;
+            if (proxyIndex.column() == 0 && role == Qt::DisplayRole)
+                return QStringLiteral("..");
+            if (proxyIndex.column() == 0 && role == Qt::DecorationRole)
+                return QApplication::style()->standardIcon(QStyle::SP_ArrowUp);
+            return {};
+        }
+        return sourceModel()->data(mapToSource(proxyIndex), role);
+    }
+
+    bool setData(const QModelIndex &proxyIndex, const QVariant &value,
+                 int role = Qt::EditRole) override
+    {
+        const QModelIndex sourceIndex = mapToSource(proxyIndex);
+        return sourceIndex.isValid() && sourceModel()->setData(sourceIndex, value, role);
+    }
+
+    Qt::ItemFlags flags(const QModelIndex &proxyIndex) const override
+    {
+        if (!proxyIndex.isValid())
+            return Qt::NoItemFlags;
+        if (proxyIndex.internalId() == ParentItem)
+            return Qt::ItemIsEnabled | Qt::ItemIsSelectable;
+        return sourceModel()->flags(mapToSource(proxyIndex));
+    }
+
+    QVariant headerData(int section, Qt::Orientation orientation,
+                        int role = Qt::DisplayRole) const override
+    {
+        return sourceModel()->headerData(section, orientation, role);
+    }
+
+    void sort(int column, Qt::SortOrder order = Qt::AscendingOrder) override
+    {
+        sourceModel()->sort(column, order);
+    }
+
+private:
+    enum : quintptr {
+        RootItem = 1,
+        ParentItem,
+        EntryItem
+    };
+
+    QFileSystemModel *m_fileSystemModel;
+    QModelIndex m_rootSourceIndex;
+
+    int parentEntryOffset() const
+    {
+        return hasParentEntry() ? 1 : 0;
+    }
+
+    QModelIndex rootProxyIndex() const
+    {
+        return m_rootSourceIndex.isValid() ? createIndex(0, 0, RootItem) : QModelIndex();
+    }
+};
+
 namespace {
+
+class StandardFileIconProvider : public QFileIconProvider
+{
+public:
+    QIcon icon(IconType type) const override
+    {
+        if (type == QFileIconProvider::Folder)
+            return QApplication::style()->standardIcon(QStyle::SP_DirIcon);
+        if (type == QFileIconProvider::File)
+            return QApplication::style()->standardIcon(QStyle::SP_FileIcon);
+        return QFileIconProvider::icon(type);
+    }
+
+    QIcon icon(const QFileInfo &info) const override
+    {
+        return QApplication::style()->standardIcon(
+            info.isDir() ? QStyle::SP_DirIcon : QStyle::SP_FileIcon);
+    }
+};
 
 QAction *makeAction(QObject *parent, const QString &text, const QKeySequence &shortcut = {})
 {
@@ -339,7 +520,9 @@ void FileManagerWindow::createLayout()
     m_fileSystemModel->setReadOnly(false);
     m_fileSystemModel->setFilter(QDir::AllEntries | QDir::NoDotAndDotDot
                                  | QDir::Hidden | QDir::System);
+    m_fileSystemModel->setIconProvider(new StandardFileIconProvider);
     m_fileSystemModel->setRootPath(QDir::rootPath());
+    m_fileSystemViewModel = new FileSystemViewModel(m_fileSystemModel, this);
 
     m_archiveModel = new QStandardItemModel(this);
     m_archiveModel->setColumnCount(5);
@@ -349,7 +532,7 @@ void FileManagerWindow::createLayout()
     });
 
     m_view = new QTreeView(central);
-    m_view->setModel(m_fileSystemModel);
+    m_view->setModel(m_fileSystemViewModel);
     m_view->setRootIsDecorated(false);
     m_view->setItemsExpandable(false);
     m_view->setUniformRowHeights(true);
@@ -377,13 +560,22 @@ void FileManagerWindow::createLayout()
     connect(m_fileSystemModel, &QFileSystemModel::directoryLoaded, this,
             [this](const QString &path) {
         if (m_archivePath.isEmpty()
-            && QDir::cleanPath(path) == QDir::cleanPath(currentFileSystemPath()))
+            && QDir::cleanPath(path) == QDir::cleanPath(currentFileSystemPath())) {
+            m_fileSystemViewModel->refresh();
+            const QModelIndex sourceRoot = m_fileSystemModel->index(path);
+            m_view->setRootIndex(m_fileSystemViewModel->mapFromSource(sourceRoot));
             updateStatus();
+        }
     });
     connect(m_view, &QTreeView::doubleClicked, this, [this](const QModelIndex &index) {
         if (m_archivePath.isEmpty()) {
-            const QString path = m_fileSystemModel->filePath(index);
-            if (m_fileSystemModel->isDir(index))
+            if (index.data(FileSystemViewModel::ParentEntryRole).toBool()) {
+                navigateUp();
+                return;
+            }
+            const QModelIndex sourceIndex = m_fileSystemViewModel->mapToSource(index);
+            const QString path = m_fileSystemModel->filePath(sourceIndex);
+            if (m_fileSystemModel->isDir(sourceIndex))
                 navigateTo(path);
             else
                 openFile(path);
@@ -412,7 +604,8 @@ void FileManagerWindow::refreshActionState()
 {
     const bool running = m_operationRunning;
     const bool inArchive = !m_archivePath.isEmpty();
-    const int selected = m_view->selectionModel()->selectedRows().size();
+    const int selected = inArchive ? selectedArchivePaths().size()
+                                   : selectedFilePaths().size();
     const bool hasArchiveCore = SevenZipBackend::isAvailable();
     bool selectedArchivesOnly = selected > 0;
     if (!inArchive) {
@@ -445,9 +638,11 @@ void FileManagerWindow::navigateTo(const QString &path)
         m_archivePrefix.clear();
         m_archiveEntries.clear();
         m_archiveHasUnsafePaths = false;
-        m_view->setModel(m_fileSystemModel);
+        m_view->setModel(m_fileSystemViewModel);
         connectSelectionModel();
-        m_view->setRootIndex(m_fileSystemModel->index(info.absoluteFilePath()));
+        const QModelIndex sourceRoot = m_fileSystemModel->index(info.absoluteFilePath());
+        m_fileSystemViewModel->setRootSourceIndex(sourceRoot);
+        m_view->setRootIndex(m_fileSystemViewModel->mapFromSource(sourceRoot));
         m_location->setText(QDir::toNativeSeparators(info.absoluteFilePath()));
         QSettings settings;
         settings.setValue(QStringLiteral("lastDirectory"), info.absoluteFilePath());
@@ -664,15 +859,20 @@ void FileManagerWindow::refreshCurrentView()
     const QString path = currentFileSystemPath();
     m_fileSystemModel->setRootPath(QString());
     m_fileSystemModel->setRootPath(path);
-    m_view->setRootIndex(m_fileSystemModel->index(path));
+    const QModelIndex sourceRoot = m_fileSystemModel->index(path);
+    m_fileSystemViewModel->setRootSourceIndex(sourceRoot);
+    m_view->setRootIndex(m_fileSystemViewModel->mapFromSource(sourceRoot));
     updateStatus();
 }
 
 QStringList FileManagerWindow::selectedFilePaths() const
 {
     QStringList paths;
-    for (const QModelIndex &index : m_view->selectionModel()->selectedRows(0))
-        paths.append(m_fileSystemModel->filePath(index));
+    for (const QModelIndex &index : m_view->selectionModel()->selectedRows(0)) {
+        if (index.data(FileSystemViewModel::ParentEntryRole).toBool())
+            continue;
+        paths.append(m_fileSystemModel->filePath(m_fileSystemViewModel->mapToSource(index)));
+    }
     return paths;
 }
 
@@ -692,7 +892,8 @@ QStringList FileManagerWindow::selectedArchivePaths() const
 
 QString FileManagerWindow::currentFileSystemPath() const
 {
-    return m_fileSystemModel->filePath(m_view->rootIndex());
+    return m_fileSystemModel->filePath(
+        m_fileSystemViewModel->mapToSource(m_view->rootIndex()));
 }
 
 void FileManagerWindow::runArchiveOperation(
@@ -1221,7 +1422,10 @@ void FileManagerWindow::showProperties()
     QStringList details;
     for (const QModelIndex &index : rows) {
         if (m_archivePath.isEmpty()) {
-            const QFileInfo info(m_fileSystemModel->filePath(index));
+            if (index.data(FileSystemViewModel::ParentEntryRole).toBool())
+                continue;
+            const QModelIndex sourceIndex = m_fileSystemViewModel->mapToSource(index);
+            const QFileInfo info(m_fileSystemModel->filePath(sourceIndex));
             details.append(QStringLiteral("%1\nType: %2\nSize: %3\nModified: %4\nPermissions: %5")
                                .arg(info.absoluteFilePath(),
                                     info.isDir() ? QStringLiteral("Folder") : QStringLiteral("File"),
@@ -1238,13 +1442,16 @@ void FileManagerWindow::showProperties()
                                     index.siblingAtColumn(3).data().toString()));
         }
     }
+    if (details.isEmpty())
+        return;
     QMessageBox::information(this, QStringLiteral("Properties"),
                              details.join(QStringLiteral("\n\n")));
 }
 
 void FileManagerWindow::updateStatus()
 {
-    const int selected = m_view->selectionModel()->selectedRows().size();
+    const int selected = m_archivePath.isEmpty() ? selectedFilePaths().size()
+                                                 : selectedArchivePaths().size();
     m_selectionStatus->setText(selected == 0
                                    ? QString()
                                    : QStringLiteral("%1 selected").arg(selected));
@@ -1255,16 +1462,17 @@ void FileManagerWindow::updateStatus()
         return;
     }
 
-    const int count = m_fileSystemModel->rowCount(m_view->rootIndex());
+    const int count = m_fileSystemViewModel->rowCount(m_view->rootIndex())
+        - (m_fileSystemViewModel->hasParentEntry() ? 1 : 0);
     statusBar()->showMessage(QStringLiteral("%1 object(s)").arg(count));
 }
 
 void FileManagerWindow::renameSelected()
 {
-    const QModelIndexList rows = m_view->selectionModel()->selectedRows(0);
-    if (rows.size() != 1 || !m_archivePath.isEmpty())
+    const QStringList paths = selectedFilePaths();
+    if (paths.size() != 1 || !m_archivePath.isEmpty())
         return;
-    const QString source = m_fileSystemModel->filePath(rows.constFirst());
+    const QString source = paths.constFirst();
     const QFileInfo info(source);
     bool accepted = false;
     const QString newName = QInputDialog::getText(

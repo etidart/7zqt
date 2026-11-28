@@ -19,6 +19,7 @@ class QLabel;
 class QLineEdit;
 class QProgressDialog;
 class QTreeView;
+class FileSystemViewModel;
 template <typename T> class QFutureWatcher;
 
 class FileManagerWindow : public QMainWindow
@@ -34,6 +35,7 @@ private:
     };
 
     QFileSystemModel *m_fileSystemModel = nullptr;
+    FileSystemViewModel *m_fileSystemViewModel = nullptr;
     QStandardItemModel *m_archiveModel = nullptr;
     QTreeView *m_view = nullptr;
     QLineEdit *m_location = nullptr;
