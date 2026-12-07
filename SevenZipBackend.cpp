@@ -1,7 +1,10 @@
 #include "SevenZipBackend.h"
 
-#include "7zip/Common/CreateCoder.h"
+#include "Common/MyInitGuid.h"
+#include "7zip/ICoder.h"
 #include "7zip/IPassword.h"
+#include "7zip/Archive/IArchive.h"
+#include "7zip/Common/CreateCoder.h"
 #include "7zip/PropID.h"
 #include "7zip/UI/Common/LoadCodecs.h"
 #include "Common/MyCom.h"
@@ -46,9 +49,6 @@ namespace {
 using NWindows::NCOM::CPropVariant;
 
 CCodecs *g_CodecsObj = nullptr;
-CExternalCodecs g_ExternalCodecs;
-const CExternalCodecs *g_ExternalCodecs_Ptr = nullptr;
-static CCodecs::CReleaser g_CodecsReleaser;
 static std::mutex g_CodecsMutex;
 
 struct CallbackState
@@ -120,30 +120,17 @@ QString formatError(HRESULT result)
 HRESULT loadCodecs()
 {
     std::lock_guard<std::mutex> lock(g_CodecsMutex);
-    if (g_CodecsObj)
+    if (g_CodecsObj && !g_CodecsObj->Formats.IsEmpty())
         return S_OK;
 
-    g_CodecsObj = new CCodecs;
-    g_ExternalCodecs.GetCodecs = g_CodecsObj;
-    g_ExternalCodecs.GetHashers = g_CodecsObj;
-    g_CodecsReleaser.Set(g_CodecsObj);
+    if (!g_CodecsObj)
+        g_CodecsObj = new CCodecs;
 
     HRESULT result = g_CodecsObj->Load();
-    if (result == S_OK && !g_CodecsObj->Formats.IsEmpty()) {
-        result = g_ExternalCodecs.Load();
-        if (result == S_OK) {
-            g_ExternalCodecs_Ptr = &g_ExternalCodecs;
-            return S_OK;
-        }
-    } else if (result == S_OK) {
+    if (result == S_OK && !g_CodecsObj->Formats.IsEmpty())
+        return S_OK;
+    if (result == S_OK)
         result = E_NOTIMPL;
-    }
-
-    g_CodecsObj->CloseLibs();
-    g_CodecsReleaser.Set(nullptr);
-    g_CodecsObj = nullptr;
-    g_ExternalCodecs.ClearAndRelease();
-    g_ExternalCodecs_Ptr = nullptr;
     return result;
 }
 
@@ -471,14 +458,6 @@ bool makeOutputStream(const QString &path, CMyComPtr<IOutStream> &output)
     return true;
 }
 
-void setExternalCodecs(IUnknown *handler)
-{
-    CMyComPtr<ISetCompressCodecsInfo> setCodecs;
-    handler->QueryInterface(IID_ISetCompressCodecsInfo, reinterpret_cast<void **>(&setCodecs));
-    if (setCodecs)
-        setCodecs->SetCompressCodecsInfo(g_CodecsObj);
-}
-
 bool openLayerFromStream(const QString &path, IInStream *input, const QString &streamPath,
                          const std::shared_ptr<CallbackState> &state,
                          ArchiveLayer &layer, QString &error)
@@ -520,7 +499,6 @@ bool openLayerFromStream(const QString &path, IInStream *input, const QString &s
             lastResult = createResult;
             continue;
         }
-        setExternalCodecs(candidate);
         const HRESULT openResult = candidate->Open(
             layer.input, nullptr, layer.openCallback);
         if (openResult == S_OK) {
@@ -1161,7 +1139,6 @@ bool rewriteArchive(ArchiveLayer *layer, int formatIndex,
             error = formatError(createResult);
             return false;
         }
-        setExternalCodecs(outArchive);
     }
 
     CMyComPtr<ISetProperties> setProperties;

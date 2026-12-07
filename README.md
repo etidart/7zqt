@@ -2,7 +2,8 @@
 
 A Linux-oriented Qt file manager with a 7-Zip-style interface. Archive
 operations call the checked-in 7-Zip archive handlers directly through their
-in-process `IInArchive` and `IOutArchive` interfaces. The application does not
+in-process `IInArchive` and `IOutArchive` interfaces. The 7-Zip archive core is
+linked statically into the application; it does not load a `7z.so` plugin or
 launch the `7z` command-line tool.
 
 ## Requirements
