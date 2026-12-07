@@ -49,6 +49,23 @@ public:
     }
 };
 
+class ArchiveItemModel final : public QStandardItemModel
+{
+public:
+    using QStandardItemModel::QStandardItemModel;
+
+    void sort(int column, Qt::SortOrder order = Qt::AscendingOrder) override
+    {
+        QStandardItemModel::sort(column, order);
+        for (int row = 1; row < rowCount(); ++row) {
+            if (item(row, 0)->text() != QStringLiteral(".."))
+                continue;
+            insertRow(0, takeRow(row));
+            break;
+        }
+    }
+};
+
 QAction *makeAction(QObject *parent, const QString &text, const QKeySequence &shortcut = {})
 {
     auto *action = new QAction(text, parent);
@@ -224,7 +241,7 @@ void FileManagerWindow::createLayout()
     m_fileSystemModel->setRootPath(QDir::rootPath());
     m_fileSystemViewModel = new FileSystemViewModel(m_fileSystemModel, this);
 
-    m_archiveModel = new QStandardItemModel(this);
+    m_archiveModel = new ArchiveItemModel(this);
     m_archiveModel->setColumnCount(5);
     m_archiveModel->setHorizontalHeaderLabels({
         QStringLiteral("Name"), QStringLiteral("Size"), QStringLiteral("Modified"),

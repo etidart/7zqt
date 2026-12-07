@@ -142,7 +142,34 @@ public:
 
     void sort(int column, Qt::SortOrder order = Qt::AscendingOrder) override
     {
+        const QModelIndexList oldIndexes = persistentIndexList();
+        QVector<QString> paths;
+        paths.reserve(oldIndexes.size());
+        for (const QModelIndex &index : oldIndexes) {
+            paths.append(index.internalId() == EntryItem
+                             ? m_fileSystemModel->filePath(mapToSource(index))
+                             : QString());
+        }
+
+        emit layoutAboutToBeChanged({}, QAbstractItemModel::VerticalSortHint);
         sourceModel()->sort(column, order);
+
+        QModelIndexList newIndexes;
+        newIndexes.reserve(oldIndexes.size());
+        for (qsizetype i = 0; i < oldIndexes.size(); ++i) {
+            const QModelIndex &oldIndex = oldIndexes.at(i);
+            if (oldIndex.internalId() == EntryItem) {
+                const QModelIndex sourceIndex = m_fileSystemModel->index(paths.at(i));
+                newIndexes.append(sourceIndex.isValid()
+                                      ? createIndex(sourceIndex.row() + parentEntryOffset(),
+                                                    oldIndex.column(), EntryItem)
+                                      : QModelIndex());
+            } else {
+                newIndexes.append(createIndex(0, oldIndex.column(), oldIndex.internalId()));
+            }
+        }
+        changePersistentIndexList(oldIndexes, newIndexes);
+        emit layoutChanged({}, QAbstractItemModel::VerticalSortHint);
     }
 
 private:

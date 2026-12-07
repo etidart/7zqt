@@ -5,6 +5,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QHeaderView>
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QMap>
@@ -258,7 +259,8 @@ void FileManagerWindow::showArchiveFolder(const QString &prefix)
         m_archiveModel->appendRow({name, size, modified, attributes, crc});
     }
 
-    m_archiveModel->sort(0, Qt::AscendingOrder);
+    m_archiveModel->sort(m_view->header()->sortIndicatorSection(),
+                         m_view->header()->sortIndicatorOrder());
     m_view->setRootIndex({});
     QString displayPath = m_archivePath;
     for (const QString &member : m_nestedArchiveMembers)

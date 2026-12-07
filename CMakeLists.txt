@@ -97,4 +97,16 @@ if(BUILD_TESTING)
     )
     target_link_libraries(7zqt_backend_tests PRIVATE sevenzip_backend)
     add_test(NAME sevenzip-backend COMMAND 7zqt_backend_tests)
+
+    add_executable(7zqt_file_system_view_model_tests
+        tests/FileSystemViewModelTests.cpp
+    )
+    target_include_directories(7zqt_file_system_view_model_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ui"
+    )
+    target_link_libraries(7zqt_file_system_view_model_tests PRIVATE Qt6::Widgets)
+    add_test(NAME file-system-view-model COMMAND 7zqt_file_system_view_model_tests)
+    set_tests_properties(file-system-view-model PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    )
 endif()
