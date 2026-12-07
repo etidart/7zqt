@@ -57,24 +57,35 @@ target_link_libraries(sevenzip_codecs PUBLIC
 )
 
 qt_add_executable(7zqt
-    main.cpp
-    FileManagerWindow.cpp
-    FileManagerWindow.h
-    SevenZipBackend.cpp
-    SevenZipBackend.h
+    src/main.cpp
+    src/ui/FileManagerWindow.cpp
+    src/ui/FileManagerWindow.h
+    src/ui/FileManagerWindowArchiveOperations.cpp
+    src/ui/FileManagerWindowFileOperations.cpp
+    src/ui/FileManagerWindowNavigation.cpp
+    src/ui/FileManagerWindowUtils.cpp
+    src/ui/FileManagerWindowUtils.h
+    src/ui/FileSystemViewModel.h
+    src/archive/SevenZipBackend.cpp
+    src/archive/SevenZipBackend.h
 )
 
-target_include_directories(7zqt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/7zip/CPP")
+target_include_directories(7zqt PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/7zip/CPP"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/archive"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui"
+)
 target_link_libraries(7zqt PRIVATE Qt6::Widgets Qt6::Concurrent sevenzip_codecs)
 
 if(BUILD_TESTING)
     add_executable(7zqt_backend_tests
         tests/SevenZipBackendTests.cpp
-        SevenZipBackend.cpp
-        SevenZipBackend.h
+        src/archive/SevenZipBackend.cpp
+        src/archive/SevenZipBackend.h
     )
     target_include_directories(7zqt_backend_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/7zip/CPP"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/archive"
     )
     target_link_libraries(7zqt_backend_tests PRIVATE Qt6::Core sevenzip_codecs)
     add_test(NAME sevenzip-backend COMMAND 7zqt_backend_tests)

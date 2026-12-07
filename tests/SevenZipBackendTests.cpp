@@ -1,4 +1,4 @@
-#include "../SevenZipBackend.h"
+#include "SevenZipBackend.h"
 
 #include <QCoreApplication>
 #include <QDir>

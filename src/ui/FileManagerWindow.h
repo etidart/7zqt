@@ -1,6 +1,6 @@
 #pragma once
 
-#include "SevenZipBackend.h"
+#include "../archive/SevenZipBackend.h"
 
 #include <QFileSystemModel>
 #include <QMainWindow>

@@ -6,6 +6,13 @@ in-process `IInArchive` and `IOutArchive` interfaces. The 7-Zip archive core is
 linked statically into the application; it does not load a `7z.so` plugin or
 launch the `7z` command-line tool.
 
+## Source layout
+
+- `src/ui/` contains the window, navigation, archive workflows, filesystem
+  actions, and small UI helpers in separate files
+- `src/archive/` contains the 7-Zip backend
+- `tests/` contains backend integration tests
+
 ## Requirements
 
 - Qt 6.9 or newer
