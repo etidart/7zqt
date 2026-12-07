@@ -10,7 +10,8 @@ launch the `7z` command-line tool.
 
 - `src/ui/` contains the window, navigation, archive workflows, filesystem
   actions, and small UI helpers in separate files
-- `src/archive/` contains the 7-Zip backend
+- `src/archive/` contains the public backend API and separate stream, archive,
+  extraction, and update implementation modules
 - `tests/` contains backend integration tests
 
 ## Requirements
