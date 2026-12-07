@@ -19,6 +19,7 @@
 #include <QLineEdit>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMenu>
 #include <QSettings>
 #include <QStatusBar>
 #include <QStyle>
@@ -117,21 +118,12 @@ void FileManagerWindow::createActions()
     m_renameAction = makeAction(this, QStringLiteral("&Rename"), QKeySequence(Qt::Key_F2));
     m_newFolderAction = makeAction(this, QStringLiteral("New &folder"),
                                    QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N));
-    fileMenu->addAction(m_infoAction);
-    fileMenu->addAction(m_renameAction);
-    fileMenu->addAction(m_newFolderAction);
     auto *quitAction = makeAction(this, QStringLiteral("E&xit"), QKeySequence::Quit);
     fileMenu->addAction(quitAction);
 
     m_copyAction = makeAction(this, QStringLiteral("&Copy to..."), QKeySequence(Qt::Key_F5));
     m_moveAction = makeAction(this, QStringLiteral("&Move to..."), QKeySequence(Qt::Key_F6));
     m_deleteAction = makeAction(this, QStringLiteral("&Delete"), QKeySequence(Qt::Key_Delete));
-    editMenu->addAction(m_copyAction);
-    editMenu->addAction(m_moveAction);
-    editMenu->addAction(m_deleteAction);
-    editMenu->addAction(m_renameAction);
-    editMenu->addAction(m_newFolderAction);
-    editMenu->addSeparator();
     auto *selectAllAction = makeAction(this, QStringLiteral("Select &All"), QKeySequence::SelectAll);
     editMenu->addAction(selectAllAction);
 
@@ -205,14 +197,6 @@ void FileManagerWindow::createLayout()
     toolbar->addAction(m_addAction);
     toolbar->addAction(m_extractAction);
     toolbar->addAction(m_testAction);
-    toolbar->addSeparator();
-    toolbar->addAction(m_copyAction);
-    toolbar->addAction(m_moveAction);
-    toolbar->addAction(m_deleteAction);
-    toolbar->addAction(m_infoAction);
-    toolbar->addSeparator();
-    toolbar->addAction(m_renameAction);
-    toolbar->addAction(m_newFolderAction);
 
     auto *central = new QWidget(this);
     auto *layout = new QVBoxLayout(central);
@@ -313,6 +297,55 @@ void FileManagerWindow::createLayout()
                 openArchive(nested);
             }
         }
+    });
+    m_view->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_view, &QTreeView::customContextMenuRequested, this,
+            [this](const QPoint &position) {
+        const QModelIndex index = m_view->indexAt(position);
+        QItemSelectionModel *selection = m_view->selectionModel();
+        if (index.isValid()) {
+            if (!selection->isSelected(index)) {
+                selection->select(index, QItemSelectionModel::ClearAndSelect
+                                             | QItemSelectionModel::Rows);
+                m_view->setCurrentIndex(index);
+            }
+        } else {
+            selection->clearSelection();
+            m_view->setCurrentIndex({});
+        }
+
+        refreshActionState();
+        QMenu menu(this);
+        if (index.isValid()) {
+            if (m_archivePath.isEmpty()) {
+                menu.addAction(m_copyAction);
+                menu.addAction(m_moveAction);
+                menu.addSeparator();
+                menu.addAction(m_addAction);
+                menu.addAction(m_extractAction);
+                menu.addAction(m_testAction);
+                menu.addSeparator();
+                menu.addAction(m_renameAction);
+                menu.addAction(m_newFolderAction);
+            } else {
+                menu.addAction(m_extractAction);
+                menu.addAction(m_testAction);
+                menu.addSeparator();
+                menu.addAction(m_deleteAction);
+                menu.addAction(m_infoAction);
+            }
+            if (m_archivePath.isEmpty()) {
+                menu.addAction(m_deleteAction);
+                menu.addAction(m_infoAction);
+            }
+        } else if (m_archivePath.isEmpty()) {
+            menu.addAction(m_newFolderAction);
+            menu.addAction(m_addAction);
+        }
+        if (!menu.actions().isEmpty())
+            menu.addSeparator();
+        menu.addAction(m_refreshAction);
+        menu.exec(m_view->viewport()->mapToGlobal(position));
     });
     connectSelectionModel();
 }

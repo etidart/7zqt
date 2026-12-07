@@ -42,7 +42,7 @@ void FileManagerWindow::refreshActionState()
     m_moveAction->setEnabled(!running && !inArchive && selected > 0);
     m_deleteAction->setEnabled(!running && selected > 0);
     m_infoAction->setEnabled(!running && selected > 0);
-    m_renameAction->setEnabled(!running && selected == 1);
+    m_renameAction->setEnabled(!running && !inArchive && selected == 1);
     m_newFolderAction->setEnabled(!running && !inArchive);
     m_upAction->setEnabled(!running);
     m_refreshAction->setEnabled(!running);
