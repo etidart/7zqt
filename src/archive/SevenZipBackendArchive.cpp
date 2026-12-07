@@ -50,6 +50,31 @@ bool getBoolProperty(IInArchive *archive, UInt32 index, PROPID propertyId)
     return false;
 }
 
+QString inferredCompressedStreamName(const QString &archiveName)
+{
+    QString name = QFileInfo(archiveName).fileName();
+    const QString lowerName = name.toLower();
+    static const QStringList tarSuffixes = {
+        QStringLiteral(".tgz"), QStringLiteral(".tpz"), QStringLiteral(".tbz"),
+        QStringLiteral(".tbz2"), QStringLiteral(".txz"), QStringLiteral(".tzst")
+    };
+    for (const QString &suffix : tarSuffixes) {
+        if (lowerName.endsWith(suffix))
+            return name.left(name.size() - suffix.size()) + QStringLiteral(".tar");
+    }
+
+    static const QStringList streamSuffixes = {
+        QStringLiteral("gz"), QStringLiteral("gzip"), QStringLiteral("bz2"),
+        QStringLiteral("bzip2"), QStringLiteral("xz"), QStringLiteral("zst"),
+        QStringLiteral("lzma"), QStringLiteral("z")
+    };
+    const QString suffix = QFileInfo(name).suffix().toLower();
+    if (!streamSuffixes.contains(suffix))
+        return {};
+    name.chop(suffix.size() + 1);
+    return name.isEmpty() ? QStringLiteral("data") : name;
+}
+
 QString getDateProperty(IInArchive *archive, UInt32 index)
 {
     CPropVariant value;
@@ -178,6 +203,7 @@ bool openLayerFromStream(const QString &path, IInStream *input, const QString &s
             layer.formatIndex = static_cast<int>(index);
             layer.archive.QueryInterface(IID_IInArchiveGetStream, &layer.getStream);
             layer.inputPath = streamPath;
+            layer.archiveName = path;
             return true;
         }
         candidate->Close();
@@ -220,6 +246,8 @@ bool readEntries(ArchiveLayer &layer, QVector<ArchiveEntry> &entries,
     }
     entries.clear();
     entries.reserve(static_cast<qsizetype>(count));
+    const QString inferredName = count == 1
+        ? inferredCompressedStreamName(layer.archiveName) : QString();
 
     for (UInt32 index = 0; index < count; ++index) {
         if (state->isCanceled()) {
@@ -238,6 +266,8 @@ bool readEntries(ArchiveLayer &layer, QVector<ArchiveEntry> &entries,
         entry.path = cleanMemberPath(getStringProperty(layer.archive, index, kpidPath));
         if (entry.path.isEmpty())
             entry.path = cleanMemberPath(getStringProperty(layer.archive, index, kpidName));
+        if (entry.path.isEmpty())
+            entry.path = inferredName;
         if (entry.path.isEmpty())
             continue;
         entry.size = getUnsignedProperty(layer.archive, index, kpidSize);

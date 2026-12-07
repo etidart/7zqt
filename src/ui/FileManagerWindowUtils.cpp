@@ -64,7 +64,9 @@ bool isArchiveFile(const QString &path)
         QStringLiteral("lzh"), QStringLiteral("lzma"), QStringLiteral("cpio"),
         QStringLiteral("deb"), QStringLiteral("rpm"), QStringLiteral("vhd"),
         QStringLiteral("vhdx"), QStringLiteral("dmg"), QStringLiteral("tgz"),
-        QStringLiteral("tbz2"), QStringLiteral("txz")
+        QStringLiteral("tbz2"), QStringLiteral("txz"), QStringLiteral("gzip"),
+        QStringLiteral("bzip2"), QStringLiteral("tbz"), QStringLiteral("tpz"),
+        QStringLiteral("tzst"), QStringLiteral("z")
     };
     return extensions.contains(QFileInfo(fileName).suffix().toLower());
 }

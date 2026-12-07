@@ -86,6 +86,7 @@ struct ArchiveLayer
     CMyComPtr<IArchiveOpenCallback> openCallback;
     CMyComPtr<IInArchiveGetStream> getStream;
     QString inputPath;
+    QString archiveName;
     int formatIndex = -1;
     int parentItemIndex = -1;
 
