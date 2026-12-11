@@ -53,7 +53,28 @@ public:
 class ArchiveItemModel final : public QStandardItemModel
 {
 public:
-    using QStandardItemModel::QStandardItemModel;
+    explicit ArchiveItemModel(int directoryRole, QObject *parent = nullptr)
+        : QStandardItemModel(parent), m_directoryRole(directoryRole)
+    {
+    }
+
+    void sort(int column, Qt::SortOrder order = Qt::AscendingOrder) override
+    {
+        QStandardItemModel::sort(column, order);
+
+        int nextDirectoryRow = 0;
+        for (int row = 0; row < rowCount(); ++row) {
+            if (!item(row, 0)->data(m_directoryRole).toBool())
+                continue;
+            if (row != nextDirectoryRow)
+                insertRow(nextDirectoryRow++, takeRow(row));
+            else
+                ++nextDirectoryRow;
+        }
+    }
+
+private:
+    int m_directoryRole;
 };
 
 QAction *makeAction(QObject *parent, const QString &text, const QKeySequence &shortcut = {})
@@ -214,7 +235,7 @@ void FileManagerWindow::createLayout()
     m_fileSystemModel->setRootPath(QDir::rootPath());
     m_fileSystemViewModel = new FileSystemViewModel(m_fileSystemModel, this);
 
-    m_archiveModel = new ArchiveItemModel(this);
+    m_archiveModel = new ArchiveItemModel(IsDirectoryRole, this);
     m_archiveModel->setColumnCount(5);
     m_archiveModel->setHorizontalHeaderLabels({
         QStringLiteral("Name"), QStringLiteral("Size"), QStringLiteral("Modified"),
