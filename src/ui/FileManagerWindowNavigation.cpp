@@ -206,6 +206,9 @@ void FileManagerWindow::openArchive(const ArchiveLocation &location)
     if (m_hasCachedArchivePassword
         && !sameArchiveLocation(m_cachedPasswordLocation, location))
         clearCachedPassword();
+    const bool reopeningCurrentLocation = !m_archivePath.isEmpty()
+        && sameArchiveLocation(currentArchiveLocation(), location);
+    const QString prefix = reopeningCurrentLocation ? m_archivePrefix : QString();
     const SevenZipBackend::PasswordCallback password = passwordCallback(location);
     runArchiveOperation(
         QStringLiteral("Reading archive contents..."),
@@ -217,7 +220,7 @@ void FileManagerWindow::openArchive(const ArchiveLocation &location)
             result.canceled = cancel.load(std::memory_order_relaxed);
             return result;
         },
-        [this, location](const ArchiveOperationResult &result) {
+        [this, location, prefix](const ArchiveOperationResult &result) {
         if (!result.success) {
             QMessageBox::warning(this, QStringLiteral("Cannot open archive"), result.error);
             return;
@@ -229,10 +232,10 @@ void FileManagerWindow::openArchive(const ArchiveLocation &location)
             m_archiveHasUnsafePaths |= !entry.safePath;
         m_archivePath = location.path;
         m_nestedArchiveMembers = location.nestedMembers;
-        m_archivePrefix.clear();
+        m_archivePrefix = prefix;
         m_view->setModel(m_archiveModel);
         connectSelectionModel();
-        showArchiveFolder({});
+        showArchiveFolder(prefix);
         if (m_archiveHasUnsafePaths)
             statusBar()->showMessage(
                 QStringLiteral("Archive contains unsafe paths; extraction is disabled."), 10000);
@@ -301,7 +304,7 @@ void FileManagerWindow::showArchiveFolder(const QString &prefix)
     for (const QString &member : m_nestedArchiveMembers)
         displayPath += QStringLiteral("!/%1").arg(member);
     if (!m_archivePrefix.isEmpty())
-        displayPath += QStringLiteral(" / %1").arg(m_archivePrefix);
+        displayPath += QStringLiteral("/%1").arg(m_archivePrefix);
     m_location->setText(QDir::toNativeSeparators(displayPath));
     updateStatus();
     refreshActionState();

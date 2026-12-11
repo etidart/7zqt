@@ -188,7 +188,7 @@ void FileManagerWindow::createActions()
         for (const QString &member : m_nestedArchiveMembers)
             path += QStringLiteral("!/%1").arg(member);
         if (!m_archivePrefix.isEmpty())
-            path += QStringLiteral(" / %1").arg(m_archivePrefix);
+            path += QStringLiteral("/%1").arg(m_archivePrefix);
         QApplication::clipboard()->setText(QDir::toNativeSeparators(path));
     });
     connect(aboutAction, &QAction::triggered, this, [this] {
