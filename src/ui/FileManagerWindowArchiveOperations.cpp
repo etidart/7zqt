@@ -231,10 +231,11 @@ void FileManagerWindow::extractArchive()
             return;
         }
     }
-    const SevenZipBackend::PasswordCallback password = passwordCallback();
+    const ArchiveLocation location = currentArchiveLocation();
+    const SevenZipBackend::PasswordCallback password = passwordCallback(location);
     runArchiveOperation(
         QStringLiteral("Extracting archive..."),
-        [location = currentArchiveLocation(), destination, members, password](
+        [location, destination, members, password](
             const std::atomic_bool &cancel, const SevenZipBackend::ProgressCallback &progress) {
             return SevenZipBackend::extractArchive(
                 location, destination, members, cancel, progress, password);
@@ -259,7 +260,8 @@ void FileManagerWindow::extractArchivesTo(const QStringList &archives, const QSt
     }
 
     const QString archive = archives.at(index);
-    const SevenZipBackend::PasswordCallback password = passwordCallback();
+    const ArchiveLocation location{QFileInfo(archive).absoluteFilePath(), {}};
+    const SevenZipBackend::PasswordCallback password = passwordCallback(location);
     runArchiveOperation(
         QStringLiteral("Extracting %1...").arg(QFileInfo(archive).fileName()),
         [archive, destination, password](
@@ -297,7 +299,7 @@ void FileManagerWindow::testArchive()
 
     const ArchiveLocation location = currentArchiveLocation();
     const QStringList members = selectedArchivePaths();
-    const SevenZipBackend::PasswordCallback password = passwordCallback();
+    const SevenZipBackend::PasswordCallback password = passwordCallback(location);
     runArchiveOperation(
         QStringLiteral("Testing archive..."),
         [location, members, password](
@@ -320,7 +322,8 @@ void FileManagerWindow::testArchives(const QStringList &archives, int index)
     if (index >= archives.size())
         return;
     const QString archive = archives.at(index);
-    const SevenZipBackend::PasswordCallback password = passwordCallback();
+    const ArchiveLocation location{QFileInfo(archive).absoluteFilePath(), {}};
+    const SevenZipBackend::PasswordCallback password = passwordCallback(location);
     runArchiveOperation(
         QStringLiteral("Testing %1...").arg(QFileInfo(archive).fileName()),
         [archive, password](const std::atomic_bool &cancel,
@@ -354,7 +357,7 @@ void FileManagerWindow::deleteSelected()
             return;
 
         const ArchiveLocation location = currentArchiveLocation();
-        const SevenZipBackend::PasswordCallback password = passwordCallback();
+        const SevenZipBackend::PasswordCallback password = passwordCallback(location);
         runArchiveOperation(
             QStringLiteral("Updating archive..."),
             [location, members, password](

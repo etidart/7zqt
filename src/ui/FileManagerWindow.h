@@ -58,6 +58,9 @@ private:
     bool m_passwordPromptActive = false;
     QString m_archivePath;
     QStringList m_nestedArchiveMembers;
+    ArchiveLocation m_cachedPasswordLocation;
+    QString m_cachedArchivePassword;
+    bool m_hasCachedArchivePassword = false;
     QString m_archivePrefix;
     QVector<ArchiveEntry> m_archiveEntries;
     bool m_archiveHasUnsafePaths = false;
@@ -70,8 +73,9 @@ private:
     void openFile(const QString &path);
     void openArchive(const QString &path);
     void openArchive(const ArchiveLocation &location);
+    void clearCachedPassword();
     ArchiveLocation currentArchiveLocation() const;
-    SevenZipBackend::PasswordCallback passwordCallback() const;
+    SevenZipBackend::PasswordCallback passwordCallback(const ArchiveLocation &location) const;
     void showArchiveFolder(const QString &prefix);
     void refreshCurrentView();
     QStringList selectedFilePaths() const;

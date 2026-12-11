@@ -21,6 +21,15 @@
 
 using namespace FileManagerWindowUtils;
 
+namespace {
+bool sameArchiveLocation(const ArchiveLocation &left, const ArchiveLocation &right)
+{
+    return QDir::cleanPath(QFileInfo(left.path).absoluteFilePath())
+               == QDir::cleanPath(QFileInfo(right.path).absoluteFilePath())
+        && left.nestedMembers == right.nestedMembers;
+}
+} // namespace
+
 void FileManagerWindow::refreshActionState()
 {
     const bool running = m_operationRunning;
@@ -54,6 +63,7 @@ void FileManagerWindow::navigateTo(const QString &path)
 {
     const QFileInfo info(path);
     if (info.isDir()) {
+        clearCachedPassword();
         m_archivePath.clear();
         m_nestedArchiveMembers.clear();
         m_archivePrefix.clear();
@@ -123,16 +133,40 @@ ArchiveLocation FileManagerWindow::currentArchiveLocation() const
     return {m_archivePath, m_nestedArchiveMembers};
 }
 
-SevenZipBackend::PasswordCallback FileManagerWindow::passwordCallback() const
+void FileManagerWindow::clearCachedPassword()
+{
+    m_cachedArchivePassword.fill(QChar(u'\0'));
+    m_cachedArchivePassword.clear();
+    m_cachedPasswordLocation = {};
+    m_hasCachedArchivePassword = false;
+}
+
+SevenZipBackend::PasswordCallback FileManagerWindow::passwordCallback(
+    const ArchiveLocation &location) const
 {
     QPointer<FileManagerWindow> guard(const_cast<FileManagerWindow *>(this));
-    return [guard]() -> std::optional<QString> {
+    ArchiveLocation passwordLocation = location;
+    passwordLocation.path = QFileInfo(location.path).absoluteFilePath();
+    const bool locationMatches = m_hasCachedArchivePassword
+        && sameArchiveLocation(m_cachedPasswordLocation, passwordLocation);
+    const std::optional<QString> cachedPassword = locationMatches
+        ? std::optional<QString>(m_cachedArchivePassword) : std::nullopt;
+    auto triedCachedPassword = std::make_shared<bool>(false);
+
+    return [guard, passwordLocation, cachedPassword, triedCachedPassword]() mutable
+               -> std::optional<QString> {
         if (!guard)
             return std::nullopt;
+        if (!*triedCachedPassword) {
+            *triedCachedPassword = true;
+            if (cachedPassword)
+                return cachedPassword;
+        }
+
         std::optional<QString> password;
         const bool invoked = QMetaObject::invokeMethod(
             guard,
-            [&password, guard] {
+            [&password, guard, passwordLocation] {
                 if (!guard)
                     return;
                 guard->m_passwordPromptActive = true;
@@ -148,8 +182,12 @@ SevenZipBackend::PasswordCallback FileManagerWindow::passwordCallback() const
                     guard, QStringLiteral("Archive password"),
                     QStringLiteral("Enter the password for this archive:"),
                     QLineEdit::Password, QString(), &accepted);
-                if (accepted)
+                if (accepted) {
                     password = value;
+                    guard->m_cachedPasswordLocation = passwordLocation;
+                    guard->m_cachedArchivePassword = value;
+                    guard->m_hasCachedArchivePassword = true;
+                }
                 if (guard) {
                     guard->m_passwordPromptActive = false;
                     if (accepted && resumeProgress && progress && guard->m_operationRunning)
@@ -165,7 +203,10 @@ void FileManagerWindow::openArchive(const ArchiveLocation &location)
 {
     if (m_operationRunning)
         return;
-    const SevenZipBackend::PasswordCallback password = passwordCallback();
+    if (m_hasCachedArchivePassword
+        && !sameArchiveLocation(m_cachedPasswordLocation, location))
+        clearCachedPassword();
+    const SevenZipBackend::PasswordCallback password = passwordCallback(location);
     runArchiveOperation(
         QStringLiteral("Reading archive contents..."),
         [location, password](const std::atomic_bool &cancel,
