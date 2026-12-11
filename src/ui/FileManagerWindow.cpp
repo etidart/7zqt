@@ -54,17 +54,6 @@ class ArchiveItemModel final : public QStandardItemModel
 {
 public:
     using QStandardItemModel::QStandardItemModel;
-
-    void sort(int column, Qt::SortOrder order = Qt::AscendingOrder) override
-    {
-        QStandardItemModel::sort(column, order);
-        for (int row = 1; row < rowCount(); ++row) {
-            if (item(row, 0)->text() != QStringLiteral(".."))
-                continue;
-            insertRow(0, takeRow(row));
-            break;
-        }
-    }
 };
 
 QAction *makeAction(QObject *parent, const QString &text, const QKeySequence &shortcut = {})
@@ -271,10 +260,6 @@ void FileManagerWindow::createLayout()
     });
     connect(m_view, &QTreeView::doubleClicked, this, [this](const QModelIndex &index) {
         if (m_archivePath.isEmpty()) {
-            if (index.data(FileSystemViewModel::ParentEntryRole).toBool()) {
-                navigateUp();
-                return;
-            }
             const QModelIndex sourceIndex = m_fileSystemViewModel->mapToSource(index);
             const QString path = m_fileSystemModel->filePath(sourceIndex);
             if (m_fileSystemModel->isDir(sourceIndex))
@@ -286,10 +271,7 @@ void FileManagerWindow::createLayout()
 
         if (index.data(IsDirectoryRole).toBool()) {
             const QString itemPath = index.data(MemberPathRole).toString();
-            if (itemPath == QStringLiteral(".."))
-                navigateUp();
-            else
-                showArchiveFolder(itemPath);
+            showArchiveFolder(itemPath);
         } else {
             const QString itemPath = index.data(MemberPathRole).toString();
             if (isArchiveFile(itemPath)) {
@@ -359,14 +341,13 @@ void FileManagerWindow::updateStatus()
                                    ? QString()
                                    : QStringLiteral("%1 selected").arg(selected));
     if (!m_archivePath.isEmpty()) {
-        const int count = m_archiveModel->rowCount() - (m_archivePrefix.isEmpty() ? 0 : 1);
+        const int count = m_archiveModel->rowCount();
         statusBar()->showMessage(QStringLiteral("%1 — %2 object(s)")
                                      .arg(QFileInfo(m_archivePath).fileName()).arg(count));
         return;
     }
 
-    const int count = m_fileSystemViewModel->rowCount(m_view->rootIndex())
-        - (m_fileSystemViewModel->hasParentEntry() ? 1 : 0);
+    const int count = m_fileSystemViewModel->rowCount(m_view->rootIndex());
     statusBar()->showMessage(QStringLiteral("%1 object(s)").arg(count));
 }
 

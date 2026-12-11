@@ -9,8 +9,6 @@
 class FileSystemViewModel : public QAbstractProxyModel
 {
 public:
-    static constexpr int ParentEntryRole = Qt::UserRole + 20;
-
     explicit FileSystemViewModel(QFileSystemModel *source, QObject *parent = nullptr)
         : QAbstractProxyModel(parent), m_fileSystemModel(source)
     {
@@ -32,10 +30,7 @@ public:
 
     bool hasParentEntry() const
     {
-        if (!m_rootSourceIndex.isValid())
-            return false;
-        const QString path = QDir::cleanPath(m_fileSystemModel->filePath(m_rootSourceIndex));
-        return path != QDir::cleanPath(QDir::rootPath());
+        return false;
     }
 
     QModelIndex mapToSource(const QModelIndex &proxyIndex) const override
@@ -44,8 +39,6 @@ public:
             return {};
         if (proxyIndex.internalId() == RootItem)
             return m_rootSourceIndex.siblingAtColumn(proxyIndex.column());
-        if (proxyIndex.internalId() == ParentItem)
-            return {};
         if (proxyIndex.internalId() == EntryItem) {
             const int sourceRow = proxyIndex.row() - parentEntryOffset();
             return sourceRow < 0
@@ -72,8 +65,6 @@ public:
         if (!m_rootSourceIndex.isValid() || parent != rootProxyIndex()
             || column < 0 || column >= columnCount(parent) || row < 0 || row >= rowCount(parent))
             return {};
-        if (hasParentEntry() && row == 0)
-            return createIndex(row, column, ParentItem);
         return createIndex(row, column, EntryItem);
     }
 
@@ -106,15 +97,6 @@ public:
     {
         if (!proxyIndex.isValid())
             return {};
-        if (proxyIndex.internalId() == ParentItem) {
-            if (role == ParentEntryRole)
-                return true;
-            if (proxyIndex.column() == 0 && role == Qt::DisplayRole)
-                return QStringLiteral("..");
-            if (proxyIndex.column() == 0 && role == Qt::DecorationRole)
-                return QApplication::style()->standardIcon(QStyle::SP_ArrowUp);
-            return {};
-        }
         return sourceModel()->data(mapToSource(proxyIndex), role);
     }
 
@@ -129,8 +111,6 @@ public:
     {
         if (!proxyIndex.isValid())
             return Qt::NoItemFlags;
-        if (proxyIndex.internalId() == ParentItem)
-            return Qt::ItemIsEnabled | Qt::ItemIsSelectable;
         return sourceModel()->flags(mapToSource(proxyIndex));
     }
 
@@ -165,7 +145,7 @@ public:
                                                     oldIndex.column(), EntryItem)
                                       : QModelIndex());
             } else {
-                newIndexes.append(createIndex(0, oldIndex.column(), oldIndex.internalId()));
+                newIndexes.append(oldIndex);
             }
         }
         changePersistentIndexList(oldIndexes, newIndexes);
@@ -175,7 +155,6 @@ public:
 private:
     enum : quintptr {
         RootItem = 1,
-        ParentItem,
         EntryItem
     };
 

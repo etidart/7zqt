@@ -59,18 +59,18 @@ int main(int argc, char *argv[])
 
     model.sort(0, Qt::DescendingOrder);
     app.processEvents();
-    if (!root.isValid() || model.rowCount(root) != 3
-        || model.index(0, 0, root).data().toString() != QStringLiteral("..")
-        || model.index(1, 0, root).data().toString() != QStringLiteral("zeta.txt")) {
+    if (!root.isValid() || model.rowCount(root) != 2
+        || model.index(0, 0, root).data().toString() != QStringLiteral("zeta.txt")
+        || model.index(1, 0, root).data().toString() != QStringLiteral("alpha.txt")) {
         std::cerr << "Descending sort lost the list root or returned the wrong order.\n";
         return 1;
     }
 
     model.sort(0, Qt::AscendingOrder);
     app.processEvents();
-    if (!root.isValid() || model.rowCount(root) != 3
-        || model.index(0, 0, root).data().toString() != QStringLiteral("..")
-        || model.index(1, 0, root).data().toString() != QStringLiteral("alpha.txt")) {
+    if (!root.isValid() || model.rowCount(root) != 2
+        || model.index(0, 0, root).data().toString() != QStringLiteral("alpha.txt")
+        || model.index(1, 0, root).data().toString() != QStringLiteral("zeta.txt")) {
         std::cerr << "Ascending sort lost the list root or returned the wrong order.\n";
         return 1;
     }

@@ -201,17 +201,6 @@ void FileManagerWindow::showArchiveFolder(const QString &prefix)
         QStringLiteral("Attributes"), QStringLiteral("CRC")
     });
 
-    if (!m_archivePrefix.isEmpty()) {
-        auto *parentName = new QStandardItem(QStringLiteral(".."));
-        parentName->setIcon(style()->standardIcon(QStyle::SP_ArrowUp));
-        parentName->setData(QStringLiteral(".."), MemberPathRole);
-        parentName->setData(true, IsDirectoryRole);
-        parentName->setData(true, IsSafeRole);
-        QList<QStandardItem *> row{parentName, new QStandardItem, new QStandardItem,
-                                   new QStandardItem, new QStandardItem};
-        m_archiveModel->appendRow(row);
-    }
-
     QMap<QString, ArchiveEntry> children;
     const QString prefixWithSlash = m_archivePrefix.isEmpty()
         ? QString() : m_archivePrefix + QLatin1Char('/');
@@ -243,9 +232,7 @@ void FileManagerWindow::showArchiveFolder(const QString &prefix)
 
     for (auto it = children.cbegin(); it != children.cend(); ++it) {
         const ArchiveEntry &entry = it.value();
-        auto *name = new QStandardItem(entry.path == QStringLiteral("..")
-                                           ? entry.path
-                                           : it.key());
+        auto *name = new QStandardItem(it.key());
         name->setIcon(style()->standardIcon(entry.isDirectory
                                                 ? QStyle::SP_DirIcon : QStyle::SP_FileIcon));
         name->setData(entry.path, MemberPathRole);
@@ -291,8 +278,6 @@ QStringList FileManagerWindow::selectedFilePaths() const
 {
     QStringList paths;
     for (const QModelIndex &index : m_view->selectionModel()->selectedRows(0)) {
-        if (index.data(FileSystemViewModel::ParentEntryRole).toBool())
-            continue;
         paths.append(m_fileSystemModel->filePath(m_fileSystemViewModel->mapToSource(index)));
     }
     return paths;
@@ -302,11 +287,8 @@ QStringList FileManagerWindow::selectedArchivePaths() const
 {
     QStringList paths;
     for (const QModelIndex &index : m_view->selectionModel()->selectedRows(0)) {
-        if (!index.data(IsDirectoryRole).toBool()
-            && index.data(MemberPathRole).toString() == QStringLiteral(".."))
-            continue;
         const QString path = index.data(MemberPathRole).toString();
-        if (!path.isEmpty() && path != QStringLiteral(".."))
+        if (!path.isEmpty())
             paths.append(path);
     }
     return paths;

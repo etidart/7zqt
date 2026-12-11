@@ -174,8 +174,6 @@ void FileManagerWindow::showProperties()
     QStringList details;
     for (const QModelIndex &index : rows) {
         if (m_archivePath.isEmpty()) {
-            if (index.data(FileSystemViewModel::ParentEntryRole).toBool())
-                continue;
             const QModelIndex sourceIndex = m_fileSystemViewModel->mapToSource(index);
             const QFileInfo info(m_fileSystemModel->filePath(sourceIndex));
             details.append(QStringLiteral("%1\nType: %2\nSize: %3\nModified: %4\nPermissions: %5")
