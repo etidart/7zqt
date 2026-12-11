@@ -68,8 +68,8 @@ void FileManagerWindow::runArchiveOperation(
             if (!guard)
                 return;
             QMetaObject::invokeMethod(
-                guard, [progressGuard, completed, total] {
-                    if (!progressGuard)
+                guard, [guard, progressGuard, completed, total] {
+                    if (!guard || guard->m_passwordPromptActive || !progressGuard)
                         return;
                     if (!total) {
                         progressGuard->setRange(0, 0);

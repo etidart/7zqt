@@ -135,10 +135,14 @@ SevenZipBackend::PasswordCallback FileManagerWindow::passwordCallback() const
             [&password, guard] {
                 if (!guard)
                     return;
+                guard->m_passwordPromptActive = true;
                 QPointer<QProgressDialog> progress = guard->m_progress;
                 const bool resumeProgress = progress && progress->isVisible();
-                if (resumeProgress)
+                if (progress) {
+                    // stop QProgressDialog's own show timer during the nested password dialog.
+                    progress->reset();
                     progress->hide();
+                }
                 bool accepted = false;
                 const QString value = QInputDialog::getText(
                     guard, QStringLiteral("Archive password"),
@@ -146,8 +150,11 @@ SevenZipBackend::PasswordCallback FileManagerWindow::passwordCallback() const
                     QLineEdit::Password, QString(), &accepted);
                 if (accepted)
                     password = value;
-                if (resumeProgress && guard && progress && guard->m_operationRunning)
-                    progress->show();
+                if (guard) {
+                    guard->m_passwordPromptActive = false;
+                    if (accepted && resumeProgress && progress && guard->m_operationRunning)
+                        progress->show();
+                }
             },
             Qt::BlockingQueuedConnection);
         return invoked ? password : std::nullopt;

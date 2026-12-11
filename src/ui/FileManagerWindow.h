@@ -55,6 +55,7 @@ private:
     QPointer<QItemSelectionModel> m_connectedSelectionModel;
     std::shared_ptr<std::atomic_bool> m_operationCancellation;
     bool m_operationRunning = false;
+    bool m_passwordPromptActive = false;
     QString m_archivePath;
     QStringList m_nestedArchiveMembers;
     QString m_archivePrefix;
