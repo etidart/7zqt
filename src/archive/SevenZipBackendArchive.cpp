@@ -228,7 +228,7 @@ bool openLayer(const QString &path, const QString &streamPath,
                ArchiveLayer &layer, QString &error)
 {
     CMyComPtr<IInStream> input;
-    if (!makeInputStream(streamPath, input)) {
+    if (!makeInputStream(streamPath, input, &state->cancel)) {
         error = QStringLiteral("Could not open archive stream: %1").arg(streamPath);
         return false;
     }
@@ -374,7 +374,10 @@ bool openSession(const ArchiveLocation &location, ArchiveSession &session,
             return false;
         }
 
-        if (parent->getStream) {
+        const bool isXzLayer = parent->formatIndex >= 0 && g_CodecsObj
+            && static_cast<unsigned>(parent->formatIndex) < g_CodecsObj->Formats.Size()
+            && g_CodecsObj->Formats[static_cast<unsigned>(parent->formatIndex)].Is_Xz();
+        if (!isXzLayer && parent->getStream) {
             CMyComPtr<ISequentialInStream> memberStream;
             const HRESULT streamResult =
                 parent->getStream->GetStream(it->archiveIndex, &memberStream);
@@ -401,8 +404,14 @@ bool openSession(const ArchiveLocation &location, ArchiveSession &session,
             QDir::temp().filePath(QStringLiteral("7zqt-inner-XXXXXX")));
         bool streamUnavailable = false;
         QString tempPath;
-        if (spoolMember(*parent, it->archiveIndex, *tempFile, state,
-                        streamUnavailable, error)) {
+        if (isXzLayer) {
+            std::unique_ptr<QTemporaryDir> temporaryDirectory;
+            if (!extractToTemp(*parent, it->archiveIndex, wanted, state,
+                               temporaryDirectory, tempPath, error))
+                return false;
+            session.nestedDirectories.push_back(std::move(temporaryDirectory));
+        } else if (spoolMember(*parent, it->archiveIndex, *tempFile, state,
+                               streamUnavailable, error)) {
             tempPath = tempFile->fileName();
             session.nestedFiles.push_back(std::move(tempFile));
         } else if (streamUnavailable) {

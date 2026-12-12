@@ -210,6 +210,43 @@ int main(int argc, char *argv[])
                QStringLiteral("Nested TAR listing returned unexpected entries.")))
         return 1;
 
+    const QString xzTar = QDir(root).filePath(QStringLiteral("inner.tar.xz"));
+    const auto xzTarCreated = SevenZipBackend::createArchive(
+        xzTar, {innerTar}, root, QStringLiteral("xz"), canceled, {});
+    if (!check(xzTarCreated.success,
+               QStringLiteral("Compressed TAR creation failed: %1").arg(xzTarCreated.error)))
+        return 1;
+    const ArchiveLocation xzTarLocation{xzTar, {QStringLiteral("inner.tar")}};
+    QVector<ArchiveEntry> xzTarEntries;
+    error.clear();
+    if (!check(SevenZipBackend::listArchive(
+                   xzTarLocation, xzTarEntries, error, canceled, {}),
+               QStringLiteral("Compressed TAR listing failed: %1").arg(error)))
+        return 1;
+    const QString xzExtracted = QDir(root).filePath(QStringLiteral("xz-extracted"));
+    if (!QDir().mkpath(xzExtracted)) {
+        std::cerr << "Could not create compressed TAR extraction directory.\n";
+        return 1;
+    }
+    const auto xzUnpacked = SevenZipBackend::extractArchive(
+        xzTarLocation, xzExtracted, {QStringLiteral("input.txt")}, canceled, {});
+    QFile xzExtractedFile(QDir(xzExtracted).filePath(QStringLiteral("input.txt")));
+    if (!check(xzUnpacked.success && xzExtractedFile.open(QIODevice::ReadOnly)
+                   && xzExtractedFile.readAll() == QByteArray("core integration test"),
+               QStringLiteral("Compressed TAR extraction failed: %1").arg(xzUnpacked.error)))
+        return 1;
+
+    std::atomic_bool cancelXzExtraction{false};
+    const auto canceledXzUnpack = SevenZipBackend::extractArchive(
+        xzTarLocation, xzExtracted, {QStringLiteral("input.txt")}, cancelXzExtraction,
+        [&cancelXzExtraction](quint64 completed, quint64 total) {
+            if (completed > 0 && total > 1)
+                cancelXzExtraction.store(true, std::memory_order_relaxed);
+        });
+    if (!check(canceledXzUnpack.canceled && !canceledXzUnpack.success,
+               QStringLiteral("Compressed TAR extraction did not respond to cancellation.")))
+        return 1;
+
     const QString encryptedArchive = QDir(root).filePath(QStringLiteral("encrypted.7z"));
     const QString expectedPassword = QStringLiteral("integration-password");
     const auto encryptedCreated = SevenZipBackend::createArchive(

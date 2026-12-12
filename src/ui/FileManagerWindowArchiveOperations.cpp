@@ -20,6 +20,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 
 using namespace FileManagerWindowUtils;
 
@@ -29,12 +30,21 @@ void FileManagerWindow::runArchiveOperation(
         const std::atomic_bool &, const SevenZipBackend::ProgressCallback &)> &operation,
     const std::function<void(const ArchiveOperationResult &)> &completion)
 {
+    struct PendingProgress {
+        std::mutex mutex;
+        quint64 completed = 0;
+        quint64 total = 0;
+        bool queued = false;
+    };
+
     auto canceled = std::make_shared<std::atomic_bool>(false);
+    auto pendingProgress = std::make_shared<PendingProgress>();
     auto *progress = new QProgressDialog(message, QStringLiteral("Cancel"), 0, 0, this);
     progress->setWindowModality(Qt::WindowModal);
-    progress->setMinimumDuration(350);
+    progress->setMinimumDuration(0);
     progress->setAutoClose(false);
     progress->setAutoReset(false);
+    progress->show();
     m_progress = progress;
     m_operationRunning = true;
     m_operationCancellation = canceled;
@@ -62,22 +72,44 @@ void FileManagerWindow::runArchiveOperation(
         refreshActionState();
     });
 
-    watcher->setFuture(QtConcurrent::run([operation, canceled, guard, progressGuard] {
+    watcher->setFuture(QtConcurrent::run(
+        [operation, canceled, guard, progressGuard, pendingProgress] {
         const SevenZipBackend::ProgressCallback report =
-            [guard, progressGuard](quint64 completed, quint64 total) {
+            [guard, progressGuard, pendingProgress](quint64 completed, quint64 total) {
             if (!guard)
                 return;
+            bool queueUpdate = false;
+            {
+                std::lock_guard<std::mutex> lock(pendingProgress->mutex);
+                pendingProgress->completed = completed;
+                pendingProgress->total = total;
+                if (!pendingProgress->queued) {
+                    pendingProgress->queued = true;
+                    queueUpdate = true;
+                }
+            }
+            if (!queueUpdate)
+                return;
             QMetaObject::invokeMethod(
-                guard, [guard, progressGuard, completed, total] {
+                guard, [guard, progressGuard, pendingProgress] {
+                    quint64 latestCompleted = 0;
+                    quint64 latestTotal = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(pendingProgress->mutex);
+                        latestCompleted = pendingProgress->completed;
+                        latestTotal = pendingProgress->total;
+                        pendingProgress->queued = false;
+                    }
                     if (!guard || guard->m_passwordPromptActive || !progressGuard)
                         return;
-                    if (!total) {
+                    if (!latestTotal) {
                         progressGuard->setRange(0, 0);
                         return;
                     }
                     progressGuard->setRange(0, 1000);
-                    const long double ratio = static_cast<long double>(completed) * 1000.0L
-                        / static_cast<long double>(total);
+                    const long double ratio =
+                        static_cast<long double>(latestCompleted) * 1000.0L
+                        / static_cast<long double>(latestTotal);
                     progressGuard->setValue(static_cast<int>(std::min(1000.0L, ratio)));
                 }, Qt::QueuedConnection);
         };

@@ -11,7 +11,8 @@ namespace {
 std::mutex g_CodecsMutex;
 }
 
-QtInputStream::QtInputStream(const QString &path)
+QtInputStream::QtInputStream(const QString &path, const std::atomic_bool *cancel)
+    : m_cancel(cancel)
 {
     m_file.setFileName(path);
     m_opened = m_file.open(QIODevice::ReadOnly);
@@ -24,6 +25,8 @@ HRESULT QtInputStream::Read(void *data, UInt32 size, UInt32 *processedSize) thro
     *processedSize = 0;
     if (!m_opened)
         return E_FAIL;
+    if (m_cancel && m_cancel->load(std::memory_order_relaxed))
+        return E_ABORT;
     const qint64 count = m_file.read(static_cast<char *>(data), size);
     if (count < 0)
         return E_FAIL;
@@ -67,7 +70,8 @@ bool QtInputStream::isOpen() const
     return m_opened;
 }
 
-QtOutputStream::QtOutputStream(const QString &path)
+QtOutputStream::QtOutputStream(const QString &path, const std::atomic_bool *cancel)
+    : m_cancel(cancel)
 {
     m_file.setFileName(path);
     m_opened = m_file.open(QIODevice::WriteOnly | QIODevice::Truncate);
@@ -80,9 +84,15 @@ HRESULT QtOutputStream::Write(const void *data, UInt32 size, UInt32 *processedSi
     *processedSize = 0;
     if (!m_opened)
         return E_FAIL;
+    if (m_cancel && m_cancel->load(std::memory_order_relaxed))
+        return E_ABORT;
     const char *bytes = static_cast<const char *>(data);
     UInt32 written = 0;
     while (written < size) {
+        if (m_cancel && m_cancel->load(std::memory_order_relaxed)) {
+            *processedSize = written;
+            return E_ABORT;
+        }
         const qint64 count = m_file.write(bytes + written, size - written);
         if (count <= 0) {
             *processedSize = written;
@@ -227,9 +237,10 @@ bool isPathWithin(const QString &parent, const QString &path)
         || (relative != QStringLiteral("..") && !relative.startsWith(QStringLiteral("../")));
 }
 
-bool makeInputStream(const QString &path, CMyComPtr<IInStream> &input)
+bool makeInputStream(const QString &path, CMyComPtr<IInStream> &input,
+                     const std::atomic_bool *cancel)
 {
-    auto *stream = new QtInputStream(path);
+    auto *stream = new QtInputStream(path, cancel);
     if (!stream->isOpen()) {
         delete stream;
         return false;

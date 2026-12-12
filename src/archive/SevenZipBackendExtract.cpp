@@ -78,7 +78,7 @@ public:
             return E_FAIL;
         }
 
-        auto *output = new QtOutputStream(target);
+        auto *output = new QtOutputStream(target, &m_state->cancel);
         if (!output->isOpen()) {
             delete output;
             m_error = QStringLiteral("Could not create extracted file: %1").arg(target);

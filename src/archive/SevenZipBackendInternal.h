@@ -49,7 +49,7 @@ class QtInputStream final : public IInStream,
     Z7_COM_UNKNOWN_IMP_3(IInStream, ISequentialInStream, IStreamGetSize)
 
 public:
-    explicit QtInputStream(const QString &path);
+    explicit QtInputStream(const QString &path, const std::atomic_bool *cancel = nullptr);
     HRESULT Read(void *data, UInt32 size, UInt32 *processedSize) throw() override;
     HRESULT Seek(Int64 offset, UInt32 origin, UInt64 *newPosition) throw() override;
     HRESULT GetSize(UInt64 *size) throw() override;
@@ -57,6 +57,7 @@ public:
 
 private:
     QFile m_file;
+    const std::atomic_bool *m_cancel = nullptr;
     bool m_opened = false;
 };
 
@@ -67,7 +68,7 @@ class QtOutputStream final : public IOutStream,
     Z7_COM_UNKNOWN_IMP_3(IOutStream, ISequentialOutStream, IOutStreamFinish)
 
 public:
-    explicit QtOutputStream(const QString &path);
+    explicit QtOutputStream(const QString &path, const std::atomic_bool *cancel = nullptr);
     HRESULT Write(const void *data, UInt32 size, UInt32 *processedSize) throw() override;
     HRESULT Seek(Int64 offset, UInt32 origin, UInt64 *newPosition) throw() override;
     HRESULT SetSize(UInt64 size) throw() override;
@@ -76,6 +77,7 @@ public:
 
 private:
     QFile m_file;
+    const std::atomic_bool *m_cancel = nullptr;
     bool m_opened = false;
 };
 
@@ -116,7 +118,8 @@ QString formatError(HRESULT result);
 HRESULT loadCodecs();
 QString cleanMemberPath(QString path);
 bool isPathWithin(const QString &parent, const QString &path);
-bool makeInputStream(const QString &path, CMyComPtr<IInStream> &input);
+bool makeInputStream(const QString &path, CMyComPtr<IInStream> &input,
+                     const std::atomic_bool *cancel = nullptr);
 bool makeOutputStream(const QString &path, CMyComPtr<IOutStream> &output);
 bool openLayerFromStream(const QString &path, IInStream *input, const QString &streamPath,
                          const std::shared_ptr<CallbackState> &state,
