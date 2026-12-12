@@ -376,6 +376,7 @@ void FileManagerWindow::closeEvent(QCloseEvent *event)
 {
     if (m_operationCancellation)
         m_operationCancellation->store(true, std::memory_order_relaxed);
+    SevenZipBackend::clearTemporaryArchiveCache();
     QSettings settings;
     settings.setValue(QStringLiteral("windowGeometry"), saveGeometry());
     if (m_archivePath.isEmpty())

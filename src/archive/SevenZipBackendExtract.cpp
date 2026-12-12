@@ -123,12 +123,24 @@ private:
 
 bool extractToTemp(ArchiveLayer &layer, UInt32 itemIndex, const QString &memberPath,
                    const std::shared_ptr<CallbackState> &state,
-                   std::unique_ptr<QTemporaryDir> &temporaryDirectory,
+                   std::shared_ptr<QTemporaryDir> &temporaryDirectory,
                    QString &outputPath, QString &error)
 {
-    temporaryDirectory = std::make_unique<QTemporaryDir>();
+    if (!temporaryDirectory) {
+#if defined(Q_OS_UNIX)
+        temporaryDirectory = std::make_shared<QTemporaryDir>(
+            QStringLiteral("/var/tmp/7zqt-archive-XXXXXX"));
+#else
+        temporaryDirectory = std::make_shared<QTemporaryDir>(
+            QDir::temp().filePath(QStringLiteral("7zqt-archive-XXXXXX")));
+#endif
+    }
     if (!temporaryDirectory->isValid()) {
+#if defined(Q_OS_UNIX)
+        error = QStringLiteral("Could not create temporary storage in /var/tmp.");
+#else
         error = QStringLiteral("Could not create temporary storage for a nested archive.");
+#endif
         return false;
     }
 
@@ -401,6 +413,11 @@ ArchiveOperationResult runExtract(
 } // namespace SevenZipBackendInternal
 
 using namespace SevenZipBackendInternal;
+
+void SevenZipBackend::clearTemporaryArchiveCache()
+{
+    clearNestedArchiveCache();
+}
 
 ArchiveOperationResult SevenZipBackend::extractArchive(
     const QString &path, const QString &destination, const QStringList &members,

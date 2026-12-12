@@ -99,7 +99,7 @@ struct ArchiveSession
 {
     std::vector<std::unique_ptr<ArchiveLayer>> layers;
     std::vector<std::unique_ptr<QTemporaryFile>> nestedFiles;
-    std::vector<std::unique_ptr<QTemporaryDir>> nestedDirectories;
+    std::vector<std::shared_ptr<QTemporaryDir>> nestedDirectories;
 
     ArchiveLayer *current() const;
 };
@@ -118,6 +118,7 @@ QString formatError(HRESULT result);
 HRESULT loadCodecs();
 QString cleanMemberPath(QString path);
 bool isPathWithin(const QString &parent, const QString &path);
+void clearNestedArchiveCache();
 bool makeInputStream(const QString &path, CMyComPtr<IInStream> &input,
                      const std::atomic_bool *cancel = nullptr);
 bool makeOutputStream(const QString &path, CMyComPtr<IOutStream> &output);
@@ -133,7 +134,7 @@ bool openSession(const ArchiveLocation &location, ArchiveSession &session,
                  QString &error, const std::shared_ptr<CallbackState> &state);
 bool extractToTemp(ArchiveLayer &layer, UInt32 itemIndex, const QString &memberPath,
                    const std::shared_ptr<CallbackState> &state,
-                   std::unique_ptr<QTemporaryDir> &temporaryDirectory,
+                   std::shared_ptr<QTemporaryDir> &temporaryDirectory,
                    QString &outputPath, QString &error);
 bool selectEntries(const QVector<ArchiveEntry> &entries, const QStringList &members,
                    QVector<UInt32> &indices, QString &error, bool forExtraction);

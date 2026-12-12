@@ -50,6 +50,7 @@ public:
 
     static bool isAvailable();
     static bool isSafeMemberPath(const QString &path);
+    static void clearTemporaryArchiveCache();
     static bool listArchive(const QString &path, QVector<ArchiveEntry> &entries,
                             QString &error, const std::atomic_bool &cancel,
                             const ProgressCallback &progress);

@@ -216,6 +216,10 @@ int main(int argc, char *argv[])
     if (!check(xzTarCreated.success,
                QStringLiteral("Compressed TAR creation failed: %1").arg(xzTarCreated.error)))
         return 1;
+    SevenZipBackend::clearTemporaryArchiveCache();
+    const QStringList cachedDirectoryFilter{QStringLiteral("7zqt-archive-*")};
+    const int cachedDirectoriesBefore = QDir(QStringLiteral("/var/tmp"))
+        .entryList(cachedDirectoryFilter, QDir::Dirs | QDir::NoDotAndDotDot).size();
     const ArchiveLocation xzTarLocation{xzTar, {QStringLiteral("inner.tar")}};
     QVector<ArchiveEntry> xzTarEntries;
     error.clear();
@@ -223,6 +227,13 @@ int main(int argc, char *argv[])
                    xzTarLocation, xzTarEntries, error, canceled, {}),
                QStringLiteral("Compressed TAR listing failed: %1").arg(error)))
         return 1;
+    if (!check(QDir(QStringLiteral("/var/tmp"))
+                       .entryList(cachedDirectoryFilter, QDir::Dirs | QDir::NoDotAndDotDot)
+                       .size() == cachedDirectoriesBefore + 1,
+               QStringLiteral("The nested XZ archive was not cached under /var/tmp.")))
+        return 1;
+    const QStringList cachedDirectoriesAfterListing = QDir(QStringLiteral("/var/tmp"))
+        .entryList(cachedDirectoryFilter, QDir::Dirs | QDir::NoDotAndDotDot);
     const QString xzExtracted = QDir(root).filePath(QStringLiteral("xz-extracted"));
     if (!QDir().mkpath(xzExtracted)) {
         std::cerr << "Could not create compressed TAR extraction directory.\n";
@@ -235,6 +246,11 @@ int main(int argc, char *argv[])
                    && xzExtractedFile.readAll() == QByteArray("core integration test"),
                QStringLiteral("Compressed TAR extraction failed: %1").arg(xzUnpacked.error)))
         return 1;
+    if (!check(QDir(QStringLiteral("/var/tmp"))
+                       .entryList(cachedDirectoryFilter, QDir::Dirs | QDir::NoDotAndDotDot)
+                       == cachedDirectoriesAfterListing,
+               QStringLiteral("The nested XZ archive cache was not reused.")))
+        return 1;
 
     std::atomic_bool cancelXzExtraction{false};
     const auto canceledXzUnpack = SevenZipBackend::extractArchive(
@@ -245,6 +261,12 @@ int main(int argc, char *argv[])
         });
     if (!check(canceledXzUnpack.canceled && !canceledXzUnpack.success,
                QStringLiteral("Compressed TAR extraction did not respond to cancellation.")))
+        return 1;
+    SevenZipBackend::clearTemporaryArchiveCache();
+    if (!check(QDir(QStringLiteral("/var/tmp"))
+                       .entryList(cachedDirectoryFilter, QDir::Dirs | QDir::NoDotAndDotDot)
+                       .size() == cachedDirectoriesBefore,
+               QStringLiteral("The nested XZ archive cache was not cleaned up.")))
         return 1;
 
     const QString encryptedArchive = QDir(root).filePath(QStringLiteral("encrypted.7z"));

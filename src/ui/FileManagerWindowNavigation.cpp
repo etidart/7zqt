@@ -63,6 +63,7 @@ void FileManagerWindow::navigateTo(const QString &path)
 {
     const QFileInfo info(path);
     if (info.isDir()) {
+        SevenZipBackend::clearTemporaryArchiveCache();
         clearCachedPassword();
         m_archivePath.clear();
         m_nestedArchiveMembers.clear();
@@ -203,6 +204,10 @@ void FileManagerWindow::openArchive(const ArchiveLocation &location)
 {
     if (m_operationRunning)
         return;
+    if (!m_archivePath.isEmpty()
+        && QDir::cleanPath(QFileInfo(m_archivePath).absoluteFilePath())
+            != QDir::cleanPath(QFileInfo(location.path).absoluteFilePath()))
+        SevenZipBackend::clearTemporaryArchiveCache();
     if (m_hasCachedArchivePassword
         && !sameArchiveLocation(m_cachedPasswordLocation, location))
         clearCachedPassword();

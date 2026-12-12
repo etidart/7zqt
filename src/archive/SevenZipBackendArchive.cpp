@@ -1,6 +1,8 @@
 #include "SevenZipBackendInternal.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
+#include <QDataStream>
 #include <QDir>
 #include <QFileInfo>
 #include <QTemporaryFile>
@@ -9,6 +11,84 @@
 #include <algorithm>
 
 namespace SevenZipBackendInternal {
+namespace {
+
+std::mutex g_nestedArchiveCacheMutex;
+QHash<QString, std::shared_ptr<QTemporaryDir>> g_nestedArchiveCache;
+
+QString nestedArchiveCacheKey(const ArchiveLocation &location, qsizetype nestedIndex)
+{
+    const QFileInfo archiveInfo(location.path);
+    QByteArray identity;
+    QDataStream stream(&identity, QIODevice::WriteOnly);
+    const QString canonicalPath = archiveInfo.canonicalFilePath();
+    stream << (canonicalPath.isEmpty() ? archiveInfo.absoluteFilePath() : canonicalPath)
+           << archiveInfo.size() << archiveInfo.lastModified().toMSecsSinceEpoch();
+    for (qsizetype index = 0; index <= nestedIndex; ++index)
+        stream << cleanMemberPath(location.nestedMembers.at(index));
+    return QString::fromLatin1(
+        QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex());
+}
+
+bool extractNestedArchiveToCache(const ArchiveLocation &location, qsizetype nestedIndex,
+                                 ArchiveLayer &parent, UInt32 itemIndex,
+                                 const QString &memberPath,
+                                 const std::shared_ptr<CallbackState> &state,
+                                 ArchiveSession &session, QString &outputPath,
+                                 QString &error)
+{
+    const QString key = nestedArchiveCacheKey(location, nestedIndex);
+    std::shared_ptr<QTemporaryDir> directory;
+    {
+        std::lock_guard<std::mutex> lock(g_nestedArchiveCacheMutex);
+        directory = g_nestedArchiveCache.value(key);
+    }
+
+    if (directory) {
+        outputPath = QDir(directory->path()).filePath(memberPath);
+        if (QFileInfo(outputPath).isFile()) {
+            session.nestedDirectories.push_back(std::move(directory));
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(g_nestedArchiveCacheMutex);
+        if (g_nestedArchiveCache.value(key) == directory)
+            g_nestedArchiveCache.remove(key);
+        directory.reset();
+    }
+
+    if (!extractToTemp(parent, itemIndex, memberPath, state, directory, outputPath, error))
+        return false;
+    if (state->isCanceled()) {
+        error = QStringLiteral("Operation canceled.");
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_nestedArchiveCacheMutex);
+        if (state->isCanceled()) {
+            error = QStringLiteral("Operation canceled.");
+            return false;
+        }
+        const auto existing = g_nestedArchiveCache.constFind(key);
+        if (existing != g_nestedArchiveCache.cend()
+            && QFileInfo(QDir(existing.value()->path()).filePath(memberPath)).isFile()) {
+            directory = existing.value();
+            outputPath = QDir(directory->path()).filePath(memberPath);
+        } else {
+            g_nestedArchiveCache.insert(key, directory);
+        }
+    }
+    session.nestedDirectories.push_back(std::move(directory));
+    return true;
+}
+
+} // namespace
+
+void clearNestedArchiveCache()
+{
+    std::lock_guard<std::mutex> lock(g_nestedArchiveCacheMutex);
+    g_nestedArchiveCache.clear();
+}
 
 QString fromBstr(BSTR value)
 {
@@ -354,7 +434,9 @@ bool openSession(const ArchiveLocation &location, ArchiveSession &session,
         return false;
     session.layers.push_back(std::move(topLayer));
 
-    for (const QString &nestedMember : location.nestedMembers) {
+    for (qsizetype nestedIndex = 0; nestedIndex < location.nestedMembers.size();
+         ++nestedIndex) {
+        const QString &nestedMember = location.nestedMembers.at(nestedIndex);
         ArchiveLayer *parent = session.current();
         QVector<ArchiveEntry> entries;
         if (!readEntries(*parent, entries, error, state))
@@ -400,28 +482,28 @@ bool openSession(const ArchiveLocation &location, ArchiveSession &session,
         }
 
         error.clear();
-        auto tempFile = std::make_unique<QTemporaryFile>(
-            QDir::temp().filePath(QStringLiteral("7zqt-inner-XXXXXX")));
-        bool streamUnavailable = false;
         QString tempPath;
         if (isXzLayer) {
-            std::unique_ptr<QTemporaryDir> temporaryDirectory;
-            if (!extractToTemp(*parent, it->archiveIndex, wanted, state,
-                               temporaryDirectory, tempPath, error))
+            if (!extractNestedArchiveToCache(location, nestedIndex, *parent,
+                                             it->archiveIndex, wanted, state, session,
+                                             tempPath, error))
                 return false;
-            session.nestedDirectories.push_back(std::move(temporaryDirectory));
-        } else if (spoolMember(*parent, it->archiveIndex, *tempFile, state,
-                               streamUnavailable, error)) {
-            tempPath = tempFile->fileName();
-            session.nestedFiles.push_back(std::move(tempFile));
-        } else if (streamUnavailable) {
-            std::unique_ptr<QTemporaryDir> temporaryDirectory;
-            if (!extractToTemp(*parent, it->archiveIndex, wanted, state,
-                               temporaryDirectory, tempPath, error))
-                return false;
-            session.nestedDirectories.push_back(std::move(temporaryDirectory));
         } else {
-            return false;
+            auto tempFile = std::make_unique<QTemporaryFile>(
+                QDir::temp().filePath(QStringLiteral("7zqt-inner-XXXXXX")));
+            bool streamUnavailable = false;
+            if (spoolMember(*parent, it->archiveIndex, *tempFile, state,
+                            streamUnavailable, error)) {
+                tempPath = tempFile->fileName();
+                session.nestedFiles.push_back(std::move(tempFile));
+            } else if (streamUnavailable) {
+                if (!extractNestedArchiveToCache(location, nestedIndex, *parent,
+                                                 it->archiveIndex, wanted, state, session,
+                                                 tempPath, error))
+                    return false;
+            } else {
+                return false;
+            }
         }
 
         auto nestedLayer = std::make_unique<ArchiveLayer>();
