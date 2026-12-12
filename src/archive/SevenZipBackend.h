@@ -65,6 +65,10 @@ public:
         const ArchiveLocation &location, const QString &destination, const QStringList &members,
         const std::atomic_bool &cancel, const ProgressCallback &progress,
         const PasswordCallback &password = {});
+    static ArchiveOperationResult extractArchiveMemberToFile(
+        const ArchiveLocation &location, const QString &member, const QString &destinationFile,
+        const std::atomic_bool &cancel, const ProgressCallback &progress,
+        const PasswordCallback &password = {});
     static ArchiveOperationResult testArchive(
         const QString &path, const QStringList &members,
         const std::atomic_bool &cancel, const ProgressCallback &progress,

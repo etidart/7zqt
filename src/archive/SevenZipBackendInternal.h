@@ -142,7 +142,8 @@ ArchiveOperationResult runExtract(
     const ArchiveLocation &location, const QString &destination,
     const QStringList &members, bool testOnly, const std::atomic_bool &cancel,
     const SevenZipBackend::ProgressCallback &progress,
-    const SevenZipBackend::PasswordCallback &password);
+    const SevenZipBackend::PasswordCallback &password,
+    const QString &fileTarget = {});
 QString temporaryArchivePath(const QString &archivePath);
 bool replaceFile(const QString &temporaryPath, const QString &destination,
                  const std::atomic_bool &cancel, QString &error);

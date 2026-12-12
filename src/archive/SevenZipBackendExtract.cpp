@@ -19,8 +19,11 @@ class ExtractCallback final : public IArchiveExtractCallback,
 
 public:
     ExtractCallback(std::shared_ptr<CallbackState> state, QString destination,
-                    const QVector<ArchiveEntry> &entries, bool testOnly)
+                    const QVector<ArchiveEntry> &entries, bool testOnly,
+                    QString fileTarget = {},
+                    QHash<UInt32, QString> outputPaths = {})
         : m_state(std::move(state)), m_destination(std::move(destination)),
+          m_fileTarget(std::move(fileTarget)), m_outputPaths(std::move(outputPaths)),
           m_testOnly(testOnly)
     {
         for (const ArchiveEntry &entry : entries)
@@ -57,7 +60,9 @@ public:
             m_error = QStringLiteral("7-Zip requested an unknown archive item.");
             return E_FAIL;
         }
-        const QString target = QDir::cleanPath(QDir(m_destination).filePath(it->path));
+        const QString outputPath = m_outputPaths.value(index, it->path);
+        const QString target = m_fileTarget.isEmpty()
+            ? QDir::cleanPath(QDir(m_destination).filePath(outputPath)) : m_fileTarget;
         if (it->isDirectory) {
             if (!QDir().mkpath(target)) {
                 m_error = QStringLiteral("Could not create extraction directory: %1").arg(target);
@@ -65,7 +70,7 @@ public:
             }
             return S_OK;
         }
-        if (QFileInfo::exists(target))
+        if (m_fileTarget.isEmpty() && QFileInfo::exists(target))
             return S_OK;
         if (!QDir().mkpath(QFileInfo(target).absolutePath())) {
             m_error = QStringLiteral("Could not create extraction directory for: %1")
@@ -108,6 +113,8 @@ public:
 private:
     std::shared_ptr<CallbackState> m_state;
     QString m_destination;
+    QString m_fileTarget;
+    QHash<UInt32, QString> m_outputPaths;
     QHash<UInt32, ArchiveEntry> m_entries;
     UInt64 m_total = 0;
     bool m_testOnly = false;
@@ -184,8 +191,103 @@ bool selectEntries(const QVector<ArchiveEntry> &entries, const QStringList &memb
     return true;
 }
 
+bool makeExtractionPaths(const QVector<ArchiveEntry> &entries, const QVector<UInt32> &indices,
+                        const QStringList &members, QHash<UInt32, QString> &outputPaths,
+                        QString &error)
+{
+    if (members.isEmpty()) {
+        for (UInt32 index : indices) {
+            const auto entryIt = std::find_if(entries.cbegin(), entries.cend(),
+                                              [index](const ArchiveEntry &entry) {
+                return entry.archiveIndex == index;
+            });
+            if (entryIt == entries.cend()) {
+                error = QStringLiteral("Selected archive entry is no longer available.");
+                return false;
+            }
+            outputPaths.insert(index, cleanMemberPath(entryIt->path));
+        }
+        return true;
+    }
+
+    QStringList directoryRoots;
+    QStringList fileRoots;
+    for (const QString &member : members) {
+        const QString path = cleanMemberPath(member);
+        const auto exactEntry = std::find_if(entries.cbegin(), entries.cend(),
+                                             [&path](const ArchiveEntry &entry) {
+            return cleanMemberPath(entry.path) == path;
+        });
+        const bool hasChildren = std::any_of(
+            entries.cbegin(), entries.cend(), [&path](const ArchiveEntry &entry) {
+                return cleanMemberPath(entry.path).startsWith(path + QLatin1Char('/'));
+            });
+        if ((exactEntry != entries.cend() && exactEntry->isDirectory) || hasChildren)
+            directoryRoots.append(path);
+        else
+            fileRoots.append(path);
+    }
+
+    for (UInt32 index : indices) {
+        const auto entryIt = std::find_if(entries.cbegin(), entries.cend(),
+                                          [index](const ArchiveEntry &entry) {
+            return entry.archiveIndex == index;
+        });
+        if (entryIt == entries.cend()) {
+            error = QStringLiteral("Selected archive entry is no longer available.");
+            return false;
+        }
+
+        const QString path = cleanMemberPath(entryIt->path);
+        QString outputPath;
+        for (const QString &root : directoryRoots) {
+            if (path == root || path.startsWith(root + QLatin1Char('/'))) {
+                const QString relativePath = path == root ? QString() : path.mid(root.size() + 1);
+                outputPath = root.section(QLatin1Char('/'), -1);
+                if (!relativePath.isEmpty()) {
+                    outputPath += QLatin1Char('/');
+                    outputPath += relativePath;
+                }
+                break;
+            }
+        }
+        if (outputPath.isEmpty() && fileRoots.contains(path))
+            outputPath = path.section(QLatin1Char('/'), -1);
+        if (outputPath.isEmpty())
+            outputPath = path;
+        if (!SevenZipBackend::isSafeMemberPath(outputPath)) {
+            error = QStringLiteral("Invalid extraction path for archive entry: %1")
+                        .arg(entryIt->path);
+            return false;
+        }
+
+        for (auto existing = outputPaths.cbegin(); existing != outputPaths.cend(); ++existing) {
+            const auto existingEntry = std::find_if(
+                entries.cbegin(), entries.cend(), [existing](const ArchiveEntry &entry) {
+                    return entry.archiveIndex == existing.key();
+                });
+            if (existingEntry == entries.cend()) {
+                error = QStringLiteral("Selected archive entry is no longer available.");
+                return false;
+            }
+            if (existing.value() == outputPath
+                || (!existingEntry->isDirectory
+                    && outputPath.startsWith(existing.value() + QLatin1Char('/')))
+                || (!entryIt->isDirectory
+                    && existing.value().startsWith(outputPath + QLatin1Char('/')))) {
+                error = QStringLiteral("Selected entries have conflicting output paths: %1")
+                            .arg(outputPath);
+                return false;
+            }
+        }
+        outputPaths.insert(index, outputPath);
+    }
+    return true;
+}
+
 bool validateExtractTargets(const QVector<ArchiveEntry> &entries, const QVector<UInt32> &indices,
-                            const QString &destination, QString &error)
+                            const QString &destination,
+                            const QHash<UInt32, QString> &outputPaths, QString &error)
 {
     const QString canonicalDestination = QFileInfo(destination).canonicalFilePath();
     if (canonicalDestination.isEmpty() || !QFileInfo(canonicalDestination).isDir()) {
@@ -203,10 +305,11 @@ bool validateExtractTargets(const QVector<ArchiveEntry> &entries, const QVector<
             return false;
         }
         const ArchiveEntry &entry = *entryIt;
-        const QString target = QDir::cleanPath(QDir(canonicalDestination).filePath(entry.path));
+        const QString outputPath = outputPaths.value(index, entry.path);
+        const QString target = QDir::cleanPath(QDir(canonicalDestination).filePath(outputPath));
         if (!isPathWithin(canonicalDestination, target)) {
             error = QStringLiteral("Archive entry escapes the extraction directory: %1")
-                        .arg(entry.path);
+                        .arg(outputPath);
             return false;
         }
         const QString relative = QDir(canonicalDestination).relativeFilePath(target);
@@ -229,7 +332,8 @@ ArchiveOperationResult runExtract(
     const ArchiveLocation &location, const QString &destination,
     const QStringList &members, bool testOnly, const std::atomic_bool &cancel,
     const SevenZipBackend::ProgressCallback &progress,
-    const SevenZipBackend::PasswordCallback &password)
+    const SevenZipBackend::PasswordCallback &password,
+    const QString &fileTarget)
 {
     const auto state = makeState(cancel, progress, password);
     ArchiveSession session;
@@ -245,10 +349,41 @@ ArchiveOperationResult runExtract(
     QVector<UInt32> indices;
     if (!selectEntries(entries, members, indices, error, !testOnly))
         return {false, false, error};
-    if (!testOnly && !validateExtractTargets(entries, indices, destination, error))
+    QHash<UInt32, QString> outputPaths;
+    if (!testOnly && !makeExtractionPaths(entries, indices, members, outputPaths, error))
         return {false, false, error};
+    QString validatedFileTarget;
+    if (!testOnly && !fileTarget.isEmpty()) {
+        if (indices.size() != 1) {
+            return {false, false,
+                    QStringLiteral("Extracting to a file requires exactly one archive entry.")};
+        }
+        const auto entryIt = std::find_if(entries.cbegin(), entries.cend(),
+                                          [index = indices.constFirst()](const ArchiveEntry &entry) {
+            return entry.archiveIndex == index;
+        });
+        if (entryIt == entries.cend() || entryIt->isDirectory) {
+            return {false, false,
+                    QStringLiteral("Only a single file can be extracted to a file path.")};
+        }
+        const QFileInfo targetInfo(fileTarget);
+        const QString canonicalParent = QFileInfo(targetInfo.absolutePath()).canonicalFilePath();
+        if (canonicalParent.isEmpty() || !QFileInfo(canonicalParent).isDir()) {
+            return {false, false, QStringLiteral("The output directory does not exist.")};
+        }
+        validatedFileTarget = QDir(canonicalParent).filePath(targetInfo.fileName());
+        const QFileInfo validatedTargetInfo(validatedFileTarget);
+        if (targetInfo.fileName().isEmpty() || validatedTargetInfo.isSymLink()
+            || validatedTargetInfo.isDir()) {
+            return {false, false, QStringLiteral("The output file path is invalid.")};
+        }
+    } else if (!testOnly
+               && !validateExtractTargets(entries, indices, destination, outputPaths, error)) {
+        return {false, false, error};
+    }
 
-    auto *callback = new ExtractCallback(state, destination, entries, testOnly);
+    auto *callback = new ExtractCallback(state, destination, entries, testOnly,
+                                         validatedFileTarget, std::move(outputPaths));
     CMyComPtr<IArchiveExtractCallback> callbackRef =
         static_cast<IArchiveExtractCallback *>(callback);
     const HRESULT result = layer->archive->Extract(
@@ -282,6 +417,14 @@ ArchiveOperationResult SevenZipBackend::extractArchive(
     const ProgressCallback &progress, const PasswordCallback &password)
 {
     return runExtract(location, destination, members, false, cancel, progress, password);
+}
+
+ArchiveOperationResult SevenZipBackend::extractArchiveMemberToFile(
+    const ArchiveLocation &location, const QString &member, const QString &destinationFile,
+    const std::atomic_bool &cancel, const ProgressCallback &progress,
+    const PasswordCallback &password)
+{
+    return runExtract(location, {}, {member}, false, cancel, progress, password, destinationFile);
 }
 
 ArchiveOperationResult SevenZipBackend::testArchive(

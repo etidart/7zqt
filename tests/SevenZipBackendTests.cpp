@@ -34,7 +34,7 @@ int main(int argc, char *argv[])
 
     const QString root = temporaryDirectory.path();
     const QString input = QDir(root).filePath(QStringLiteral("input.txt"));
-    const QString folder = QDir(root).filePath(QStringLiteral("folder"));
+    const QString folder = QDir(root).filePath(QStringLiteral("parent/folder"));
     const QString nested = QDir(folder).filePath(QStringLiteral("nested.txt"));
     if (!QDir().mkpath(folder) || !writeFile(input, "core integration test")
         || !writeFile(nested, "nested archive member")) {
@@ -80,7 +80,7 @@ int main(int argc, char *argv[])
         return 1;
     }
     const auto unpacked = SevenZipBackend::extractArchive(
-        archive, extracted, {QStringLiteral("folder")}, canceled, {});
+        archive, extracted, {QStringLiteral("parent/folder")}, canceled, {});
     if (!check(unpacked.success,
                QStringLiteral("Archive extraction failed: %1").arg(unpacked.error)))
         return 1;
@@ -92,6 +92,42 @@ int main(int argc, char *argv[])
     if (!check(extractedContents == QByteArray("nested archive member"),
                QStringLiteral("Extracted content did not match the source: %1; files: %2")
                    .arg(QString::fromUtf8(extractedContents), extractedNames)))
+        return 1;
+
+    const QString multiExtracted = QDir(root).filePath(QStringLiteral("multi-extracted"));
+    if (!QDir().mkpath(multiExtracted)) {
+        std::cerr << "Could not create multiple-file extraction directory.\n";
+        return 1;
+    }
+    const auto multipleUnpacked = SevenZipBackend::extractArchive(
+        archive, multiExtracted,
+        {QStringLiteral("parent/folder/nested.txt"), QStringLiteral("input.txt")},
+        canceled, {});
+    QFile flattenedNested(QDir(multiExtracted).filePath(QStringLiteral("nested.txt")));
+    QFile flattenedInput(QDir(multiExtracted).filePath(QStringLiteral("input.txt")));
+    if (!check(multipleUnpacked.success
+                   && flattenedNested.open(QIODevice::ReadOnly)
+                   && flattenedNested.readAll() == QByteArray("nested archive member")
+                   && flattenedInput.open(QIODevice::ReadOnly)
+                   && flattenedInput.readAll() == QByteArray("core integration test"),
+               QStringLiteral("Selected files were not extracted directly to the destination: %1")
+                   .arg(multipleUnpacked.error)))
+        return 1;
+
+    const QString extractedFile = QDir(root).filePath(QStringLiteral("renamed-output.txt"));
+    if (!writeFile(extractedFile, "existing output")) {
+        std::cerr << "Could not create existing output file.\n";
+        return 1;
+    }
+    const auto extractedToFile = SevenZipBackend::extractArchiveMemberToFile(
+        ArchiveLocation{archive, {}}, QStringLiteral("parent/folder/nested.txt"), extractedFile,
+        canceled, {});
+    QFile extractedToFileContents(extractedFile);
+    if (!check(extractedToFile.success
+                   && extractedToFileContents.open(QIODevice::ReadOnly)
+                   && extractedToFileContents.readAll() == QByteArray("nested archive member"),
+               QStringLiteral("Extracting an archive member to a chosen file path failed: %1")
+                   .arg(extractedToFile.error)))
         return 1;
 
     const QString innerArchive = QDir(root).filePath(QStringLiteral("inner.7z"));
@@ -227,7 +263,7 @@ int main(int argc, char *argv[])
         return 1;
 
     const auto removed = SevenZipBackend::removeEntries(
-        archive, {QStringLiteral("folder")}, canceled, {});
+        archive, {QStringLiteral("parent/folder")}, canceled, {});
     if (!check(removed.success, QStringLiteral("Archive update failed: %1").arg(removed.error)))
         return 1;
     entries.clear();

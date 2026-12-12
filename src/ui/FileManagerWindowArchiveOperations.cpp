@@ -215,15 +215,60 @@ void FileManagerWindow::extractArchive()
                                              "contains absolute paths or parent-directory references."));
         return;
     }
+
+    QStringList members = selectedArchivePaths();
+    if (members.isEmpty() && !m_archivePrefix.isEmpty())
+        members.append(m_archivePrefix);
+    if (members.size() == 1) {
+        const QString member = members.constFirst();
+        const auto entry = std::find_if(m_archiveEntries.cbegin(), m_archiveEntries.cend(),
+                                        [&member](const ArchiveEntry &candidate) {
+            return cleanMemberPath(candidate.path) == cleanMemberPath(member);
+        });
+        if (entry != m_archiveEntries.cend() && !entry->isDirectory) {
+            const QString suggestedPath =
+                QDir::home().filePath(QFileInfo(member).fileName());
+            const QString destinationFile = QFileDialog::getSaveFileName(
+                this, QStringLiteral("Extract file"), suggestedPath);
+            if (destinationFile.isEmpty())
+                return;
+            if (!SevenZipBackend::isSafeMemberPath(member)) {
+                QMessageBox::critical(
+                    this, QStringLiteral("Unsafe archive path"),
+                    QStringLiteral("The selected entry cannot be extracted safely."));
+                return;
+            }
+
+            const ArchiveLocation location = currentArchiveLocation();
+            const SevenZipBackend::PasswordCallback password = passwordCallback(location);
+            runArchiveOperation(
+                QStringLiteral("Extracting file..."),
+                [location, member, destinationFile, password](
+                    const std::atomic_bool &cancel,
+                    const SevenZipBackend::ProgressCallback &progress) {
+                    return SevenZipBackend::extractArchiveMemberToFile(
+                        location, member, destinationFile, cancel, progress, password);
+                },
+                [this, destinationFile](const ArchiveOperationResult &result) {
+                    if (!result.success) {
+                        QMessageBox::critical(this, QStringLiteral("Extraction failed"),
+                                              result.error);
+                        return;
+                    }
+                    QMessageBox::information(
+                        this, QStringLiteral("Extraction complete"),
+                        QStringLiteral("File was extracted to %1").arg(destinationFile));
+                });
+            return;
+        }
+    }
+
     const QString destination = QFileDialog::getExistingDirectory(
         this, QStringLiteral("Extract to"), QDir::homePath(),
         QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
     if (destination.isEmpty())
         return;
 
-    QStringList members = selectedArchivePaths();
-    if (members.isEmpty() && !m_archivePrefix.isEmpty())
-        members.append(m_archivePrefix);
     for (const QString &member : members) {
         if (!SevenZipBackend::isSafeMemberPath(member)) {
             QMessageBox::critical(this, QStringLiteral("Unsafe archive path"),
